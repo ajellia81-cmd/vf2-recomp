@@ -148,6 +148,7 @@
 #include "backgrounds.h"
 #include "gpu_picture.h"
 #include "display_color.h"
+#include "crt_colours.h"
 #include "screen_filter.h"
 #include "../gpu/gpu3d.h"
 #include "menu.h"
@@ -557,6 +558,7 @@ struct settings
 	int pipelined_at = 0;
 	int ios_resolution = 0; // 0: 2868 x 1320; 1..MAX_SCALE: original integer render scales
 	int brightness = 100;
+	int crt_colours = 0, gamma = 100;
 	bool haptics = true;
 	int haptic_strength = 75, haptic_players = 1;
 	int secret = 0;   // Cheats > Secret character: the fighter in Akira's place (model2a::set_secret_character), 0 none
@@ -600,6 +602,8 @@ struct settings
 		num("scale", scale, 0, MAX_SCALE);
 		num("ios_resolution", ios_resolution, 0, MAX_SCALE);
 		num("brightness", brightness, 50, 200);
+		num("crt_colours", crt_colours, 0, crt::N_PRESETS - 1);
+		num("gamma", gamma, crt::GAMMA_MIN, crt::GAMMA_MAX);
 		flag("haptics", haptics);
 		num("haptic_strength", haptic_strength, 0, 100);
 		num("haptic_players", haptic_players, 1, 3);
@@ -671,6 +675,7 @@ struct settings
 		fprintf(f, "settings_version = %d\n", version);
 		fprintf(f, "haptics = %d\nhaptic_strength = %d\nhaptic_players = %d\n", int(haptics), haptic_strength, haptic_players);
 		fprintf(f, "ios_resolution = %d\nbrightness = %d\npads_swapped = %d\n", ios_resolution, brightness, int(pads_swapped));
+		fprintf(f, "crt_colours = %d\ngamma = %d\n", crt_colours, gamma);
 		fprintf(f, "scale = %d\npicture_shape = %d\nfullscreen = %d\nframe_timings = %d\nvolume = %d\narcade_mode = %d\n"
 				"background_filter = %d\nmusic_volume = %d\neffects_volume = %d\nantialiasing = %d\nshow_fps = %d\nscreen_filter = %d\nring_size = %d\nsmooth_motion = %d\npipelined_at = %d\narcade_coins = %d\n", scale, aspect,
 				int(fullscreen), int(timings), volume, int(arcade), int(smooth_bg), music, effects, aa, int(show_fps), filter, ring, int(smooth), pipelined_at, arcade_coin);
@@ -2298,6 +2303,7 @@ static int run_game(int argc, char **argv, bool &quit_application)
 	};
 	auto on_off = [](bool b) { return std::string(b ? "On" : "Off"); };
 	auto wrap = [](int v, int n) { return (v % n + n) % n; };
+	crt::Colours crt_paint;
 	auto back_item = [&] { return menu_item{ "Back", "Back to the previous page.", {}, {}, [&] { menu.pop(); } }; };
 	auto display_page = [&] {
 		menu_page p{ "Display", "", {} };
@@ -2391,6 +2397,12 @@ static int run_game(int argc, char **argv, bool &quit_application)
 		p.items.push_back({ "Brightness", "100% is the original picture. Increase up to 200% to brighten the game; bright highlights may clip. Menus and touch controls are unchanged.",
 			[&] { return std::to_string(cfg.brightness) + "%"; },
 			[&](int d) { cfg.brightness = std::clamp(cfg.brightness + 10 * d, 50, 200); cfg_dirty = true; } });
+		p.items.push_back({ "CRT colours", "Use the colours of an arcade monitor or TV. Off keeps the original colours.",
+			[&] { return std::string(crt::PRESETS[cfg.crt_colours].name) + (cfg.crt_colours && crt_paint.failed() ? " (unavailable)" : ""); },
+			[&](int d) { cfg.crt_colours = wrap(cfg.crt_colours + d, crt::N_PRESETS); cfg_dirty = true; } });
+		p.items.push_back({ "Gamma", "Higher gamma lifts midtones without changing black or white. 100% is the original.",
+			[&] { return std::to_string(cfg.gamma) + "%" + (cfg.gamma != 100 && crt_paint.failed() ? " (unavailable)" : ""); },
+			[&](int d) { cfg.gamma = std::clamp(cfg.gamma + 5 * d, crt::GAMMA_MIN, crt::GAMMA_MAX); cfg_dirty = true; } });
 		p.items.push_back({ "Screen filter",
 			"Scanlines adds the dark lines between the arcade monitor's rows. CRT adds those, the monitor's red, green and blue stripes, and slightly darker corners. The lines need a large window or fullscreen to show.",
 			[&] { return std::string(FILTER_NAMES[cfg.filter]); },
@@ -2791,6 +2803,7 @@ static int run_game(int argc, char **argv, bool &quit_application)
 	// drawn on the CPU or the GPU, one being drawn alongside), and the picture on show drawn again
 	// as it was. VF2_RESET_AT=pass,...: tests, as if the device had been reset at those passes.
 	auto textures_lost = [&](bool device) {
+		if (device) crt_paint.lost();
 		fprintf(stderr, "the renderer's %s reset: its textures made again\n", device ? "device" : "targets");
 		if (async_pending) {   // (its texture may be gone: nothing unlocked into it, the picture dropped)
 			m.render_wait();
@@ -3406,7 +3419,9 @@ static int run_game(int argc, char **argv, bool &quit_application)
 #endif
 		SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
 		SDL_RenderClear(ren);
-		draw_game_picture(ren, gpu.shown ? gpu_pic.target() : tex, cfg.brightness);
+		SDL_Texture *window_picture = gpu.shown ? gpu_pic.target() : tex;
+		if (window_picture && !crt_paint.draw(ren, window_picture, nullptr, cfg.crt_colours, cfg.brightness, cfg.gamma))
+			draw_game_picture(ren, window_picture, cfg.brightness);
 		draw_filter();
 		menu.render();
 		pace.blit += SDL_GetTicksNS() - tb;
