@@ -118,3 +118,4 @@ jobs:
           retention-days: 3
           compression-level: 0
 # Build 16: fixed maximum post-KO intensity by user request.
+# 2026-12-13: package the current offline iOS port for personal testing.
