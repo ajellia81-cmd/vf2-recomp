@@ -560,6 +560,7 @@ struct settings
 	int brightness = 100;
 	int crt_colours = 0, gamma = 100;
 	bool hud_hidden = false;
+	bool debug_mode = false;
 	int infinite_energy = 0, one_hit_ko = 0, no_time_limit = 0, ring_cheat = 0, jacky_bird = 0;
 	int vs_stage = 0;
 	bool haptics = true;
@@ -608,6 +609,7 @@ struct settings
 		num("crt_colours", crt_colours, 0, crt::N_PRESETS - 1);
 		num("gamma", gamma, crt::GAMMA_MIN, crt::GAMMA_MAX);
 		{ int hide = 0; num("hud_hidden", hide, 0, 1); hud_hidden = hide != 0; }
+		flag("debug_mode", debug_mode);
 		num("infinite_energy", infinite_energy, 0, 3);
 		num("one_hit_ko", one_hit_ko, 0, 1);
 		num("no_time_limit", no_time_limit, 0, 1);
@@ -687,6 +689,7 @@ struct settings
 		fprintf(f, "ios_resolution = %d\nbrightness = %d\npads_swapped = %d\n", ios_resolution, brightness, int(pads_swapped));
 		fprintf(f, "crt_colours = %d\ngamma = %d\n", crt_colours, gamma);
 		fprintf(f, "hud_hidden = %d\n", int(hud_hidden));
+		if (debug_mode) fprintf(f, "debug_mode = 1\n");
 		fprintf(f, "infinite_energy = %d\none_hit_ko = %d\nno_time_limit = %d\nring_cheat = %d\njacky_bird = %d\n",
 			infinite_energy, one_hit_ko, no_time_limit, ring_cheat, jacky_bird);
 		fprintf(f, "stage_select = %d\n", vs_stage);
@@ -1032,6 +1035,7 @@ static int run_game(int argc, char **argv, bool &quit_application)
 		fprintf(stderr, "not the program known: the boot's WARNING runs in full (unseen)\n");
 	uint64_t game_frame = 0;   // frames drawn since the boot (the script's frame numbers)
 	auto boot = [&] {
+		m.set_debug_mode(cfg.debug_mode);
 		if (m.assignment(model2a::game_assignment::difficulty) < 0) {
 			m.reset();
 			for (int i = 0; i < 120 && m.assignment(model2a::game_assignment::difficulty) < 0; i++) m.run_frame();
@@ -2286,7 +2290,7 @@ static int run_game(int argc, char **argv, bool &quit_application)
 	// Reset (the menu, F3): the menu closes, a paused game unpauses, and the screen goes black at
 	// once while the boot runs unseen, not the last picture held.
 	// the arcade settings as their page opened (and the ring): see arcade_page
-	std::optional<std::array<int, 9>> assign_before;
+	std::optional<std::array<int, 10>> assign_before;
 	auto reset_game = [&] {
 #if defined(VF2_IOS)
 		feedback.stop(pads);
@@ -2484,17 +2488,21 @@ static int run_game(int argc, char **argv, bool &quit_application)
 	// starts, so closing the menu after changing one restarts it (only if something is different) ----
 	using ga = model2a::game_assignment;
 	constexpr int N_ASSIGN = 7;
-	static_assert(std::tuple_size_v<decltype(assign_before)::value_type> == N_ASSIGN + 2);
+	static_assert(std::tuple_size_v<decltype(assign_before)::value_type> == N_ASSIGN + 3);
 	auto assignments_now = [&] {
-		std::array<int, N_ASSIGN + 2> v;
+		std::array<int, N_ASSIGN + 3> v;
 		for (int i = 0; i < N_ASSIGN; i++) v[i] = m.assignment(ga(i));
 		v[N_ASSIGN] = cfg.ring;
 		v[N_ASSIGN + 1] = cfg.secret;   // (Cheats: the select sets the fighter as it opens, so it restarts too)
+		v[N_ASSIGN + 2] = cfg.debug_mode;
 		return v;
 	};
 	auto arcade_page = [&] {
 		if (!assign_before) assign_before = assignments_now();
 		menu_page p{ "Arcade settings: a change restarts the game when the menu closes", "", {} };   // always in view
+		p.items.push_back({ "Debug mode", "Show the original cabinet's CPU, polygon and hit information. Changing it restarts the game.",
+			[&] { return on_off(cfg.debug_mode); },
+			[&](int) { cfg.debug_mode = !cfg.debug_mode; cfg_dirty = true; } });
 		auto choice = [&](const char *label, const char *help, ga a, std::function<std::string(int)> name) {
 			p.items.push_back({ label, help,
 				[&m, a, name] { int v = m.assignment(a); return v < 0 ? std::string("-") : name(v); },

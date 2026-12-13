@@ -271,6 +271,7 @@ public:
 	static constexpr int VS_LAST_STAGE = 10;
 	void select_vs_stage(int stage);
 	void fight_cheats(int infinite, bool one_hit, bool no_time, int ring, int bird);
+	void set_debug_mode(bool on) { m_debug_mode = on; }
 	// Blanks the FREE PLAY notices (the attract's, bottom left, and the fight's FREEPLAY, top
 	// right between PUSH START BUTTON): for the PC way of playing, always free play. Checked
 	// against the data ROM; returns how many it found.
@@ -488,6 +489,7 @@ private:
 	int m_ring_width = 0;                   // set_ring_width's (0: by difficulty)
 	float m_ring_own = 0;
 	bool m_ring_own_kept = false;
+	bool m_debug_mode = false;
 	int m_selected_vs_stage = 0;
 	bool m_draw_3d = true;   // the geometrizer and the 3D (m_geo_read_start_address is there)
 	u32 m_videocontrol = 0, m_framenum = 0;

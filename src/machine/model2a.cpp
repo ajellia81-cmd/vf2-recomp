@@ -984,7 +984,13 @@ void model2a::run_frame()
 		m_ram_log.erase(m_ram_log.begin(), it);
 	}
 	keep_2d();
+	const u8 arcade_switches = m_sw;
+	if (m_debug_mode) {
+		write_dword(0x508000, read_dword(0x508000) | 0x4000);
+		m_sw &= u8(~1);
+	}
 	while (m_frame_number == f) timeslice();
+	if (m_debug_mode) m_sw = arcade_switches;
 	take_audio();
 	m_scroll_hist[f % SCROLL_HIST] = { int64_t(f), m_tiles.tile_r(0x5002), m_tiles.tile_r(0x5006) };   // (smooth motion's backdrop)
 	record_scroll_input(f);
