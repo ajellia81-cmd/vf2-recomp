@@ -559,6 +559,7 @@ struct settings
 	int ios_resolution = 0; // 0: 2868 x 1320; 1..MAX_SCALE: original integer render scales
 	int brightness = 100;
 	int crt_colours = 0, gamma = 100;
+	bool hud_hidden = false;
 	bool haptics = true;
 	int haptic_strength = 75, haptic_players = 1;
 	int secret = 0;   // Cheats > Secret character: the fighter in Akira's place (model2a::set_secret_character), 0 none
@@ -604,6 +605,7 @@ struct settings
 		num("brightness", brightness, 50, 200);
 		num("crt_colours", crt_colours, 0, crt::N_PRESETS - 1);
 		num("gamma", gamma, crt::GAMMA_MIN, crt::GAMMA_MAX);
+		{ int hide = 0; num("hud_hidden", hide, 0, 1); hud_hidden = hide != 0; }
 		flag("haptics", haptics);
 		num("haptic_strength", haptic_strength, 0, 100);
 		num("haptic_players", haptic_players, 1, 3);
@@ -676,6 +678,7 @@ struct settings
 		fprintf(f, "haptics = %d\nhaptic_strength = %d\nhaptic_players = %d\n", int(haptics), haptic_strength, haptic_players);
 		fprintf(f, "ios_resolution = %d\nbrightness = %d\npads_swapped = %d\n", ios_resolution, brightness, int(pads_swapped));
 		fprintf(f, "crt_colours = %d\ngamma = %d\n", crt_colours, gamma);
+		fprintf(f, "hud_hidden = %d\n", int(hud_hidden));
 		fprintf(f, "scale = %d\npicture_shape = %d\nfullscreen = %d\nframe_timings = %d\nvolume = %d\narcade_mode = %d\n"
 				"background_filter = %d\nmusic_volume = %d\neffects_volume = %d\nantialiasing = %d\nshow_fps = %d\nscreen_filter = %d\nring_size = %d\nsmooth_motion = %d\npipelined_at = %d\narcade_coins = %d\n", scale, aspect,
 				int(fullscreen), int(timings), volume, int(arcade), int(smooth_bg), music, effects, aa, int(show_fps), filter, ring, int(smooth), pipelined_at, arcade_coin);
@@ -950,6 +953,7 @@ static int run_game(int argc, char **argv, bool &quit_application)
 	if (!SDL_Init(SDL_INIT_VIDEO)) return fail(SDL_GetError());
 #endif
 	model2a m(std::move(roms));   // (recompiles the i960's program, unless VF2_INTERP)
+	m.set_hud_hidden(cfg.hud_hidden);
 	if (arg_interp) m.use_interpreter();
 	if (m.recompiled()) {
 		const i960rec::native_stats &st = m.native_stats();
@@ -2307,6 +2311,14 @@ static int run_game(int argc, char **argv, bool &quit_application)
 	auto back_item = [&] { return menu_item{ "Back", "Back to the previous page.", {}, {}, [&] { menu.pop(); } }; };
 	auto display_page = [&] {
 		menu_page p{ "Display", "", {} };
+		p.items.push_back({ "Fight HUD", "Show or hide health bars, names and the timer during fights.",
+			[&] { return on_off(!cfg.hud_hidden); },
+			[&](int) {
+				finish_async(false);
+				cfg.hud_hidden = !cfg.hud_hidden; cfg_dirty = true;
+				m.set_hud_hidden(cfg.hud_hidden);
+				redraw_shown();
+			} });
 #if defined(VF2_IOS)
 		p.items.push_back({ "Resolution", "Original 1x-6x render scales, followed by direct 2868 x 1320 rendering. All resolutions honor Picture shape.",
 			[&] { return cfg.ios_resolution ? std::to_string(cfg.ios_resolution) + "x" : std::string("2868 x 1320 (iPhone)"); },

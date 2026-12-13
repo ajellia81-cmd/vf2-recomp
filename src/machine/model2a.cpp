@@ -1802,7 +1802,7 @@ void model2a::draw_picture(u32 *out, size_t stride, bool polygons, bool async, f
 	const int s = m_scale, e = m_ext, w = WIDTH + 2 * e;
 	// smooth motion: the 2D drawn once a game frame, its in-between pictures reusing it
 	const bool smoothly = alpha >= 0 && polygons && m_video->smooth() && !m_video->shows_framebuffer();
-	const uint64_t key[] = { m_frame_number, uint64_t(s), uint64_t(e), uint64_t(m_backdrop_smooth), uint64_t(parts != nullptr) };
+	const uint64_t key[] = { m_frame_number, uint64_t(s), uint64_t(e), uint64_t(m_backdrop_smooth), uint64_t(parts != nullptr), uint64_t(m_hud_hidden) };
 	if (!smoothly || memcmp(key, m_2d_key, sizeof key)) {
 		draw_2d(polygons, parts != nullptr);
 		memcpy(m_2d_key, key, sizeof key);
@@ -2035,7 +2035,8 @@ void model2a::draw_2d(bool polygons, bool parts)
 				m_tiles.draw(m_sys24_mid, clip, layer << 1, 0, 0);
 		} else {
 			m_sys24_top.fill(0, all);
-			for (int layer = 3; layer >= 0; layer--) {
+			const int lowest = m_hud_hidden && game_mode() == 9 ? 2 : 0;
+			for (int layer = 3; layer >= lowest; layer--) {
 				m_tiles.draw(m_sys24_top, clip, (layer << 1) | 1, 0, 0);
 				if (wide && layer >= 2) m_tiles.draw_sides(m_sys24_top, (layer << 1) | 1, 0, e, pan);
 			}

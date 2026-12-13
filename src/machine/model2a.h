@@ -275,6 +275,7 @@ public:
 	void show_free_play_text();   // (puts back what hide_free_play_text changed: the arcade way)
 	// The game's mode (0x50002b): 0x11 in its test mode, 3 in the attract, 9 in a fight
 	u8 game_mode() const { return m_workram[0x2b]; }
+	void set_hud_hidden(bool hide) { m_hud_hidden = hide; }
 	// The stage backdrop above 1x: softened and smoothly enlarged, or its pixels as blocks (the
 	// arcade's, enlarged). Only in a fight (wide_frame()); the rest of the 2D stays sharp.
 	void set_backdrop_filter(bool smooth) { m_backdrop_smooth = smooth; }
@@ -518,7 +519,8 @@ private:
 	void draw_2d(bool polygons, bool parts);
 	bool m_2d_wide = false, m_2d_filter = false;   // what the last draw_2d drew
 	uint64_t m_2d_version = 0;
-	uint64_t m_2d_key[5] = { ~0ull };              // smooth motion: the frame, scale, width, filter and parts it was drawn for
+	bool m_hud_hidden = false;
+	uint64_t m_2d_key[6] = { ~0ull };
 	void compose(u32 *out, size_t stride, const bitmap_rgb32 *layer3d, int x0, int x1, bool smooth, u32 pen0, int bdx = 0, int bdy = 0);
 	// Antialiasing's Low (set_edge_aa): the 3D's edges smoothed once it's on the picture beneath it
 	bool m_edge_aa = false;
