@@ -559,6 +559,8 @@ struct settings
 	int pipelined_at = 0;
 	int ios_resolution = 0; // 0: 2868 x 1320; 1..MAX_SCALE: original integer render scales
 	int brightness = 100;
+	int frame_limit = -1;
+	bool vsync = true;
 	int crt_colours = 0, gamma = 100;
 	bool hud_hidden = false;
 	bool debug_mode = false;
@@ -609,6 +611,8 @@ struct settings
 		num("brightness", brightness, 50, 200);
 		num("crt_colours", crt_colours, 0, crt::N_PRESETS - 1);
 		num("gamma", gamma, crt::GAMMA_MIN, crt::GAMMA_MAX);
+		num("frame_limit", frame_limit, -1, 144);
+		flag("vsync", vsync);
 		{ int hide = 0; num("hud_hidden", hide, 0, 1); hud_hidden = hide != 0; }
 		flag("debug_mode", debug_mode);
 		num("infinite_energy", infinite_energy, 0, 3);
@@ -689,6 +693,7 @@ struct settings
 		fprintf(f, "haptics = %d\nhaptic_strength = %d\nhaptic_players = %d\n", int(haptics), haptic_strength, haptic_players);
 		fprintf(f, "ios_resolution = %d\nbrightness = %d\npads_swapped = %d\n", ios_resolution, brightness, int(pads_swapped));
 		fprintf(f, "crt_colours = %d\ngamma = %d\n", crt_colours, gamma);
+		fprintf(f, "frame_limit = %d\nvsync = %d\n", frame_limit, int(vsync));
 		fprintf(f, "hud_hidden = %d\n", int(hud_hidden));
 		if (debug_mode) fprintf(f, "debug_mode = 1\n");
 		fprintf(f, "infinite_energy = %d\none_hit_ko = %d\nno_time_limit = %d\nring_cheat = %d\njacky_bird = %d\n",
@@ -1240,7 +1245,7 @@ static int run_game(int argc, char **argv, bool &quit_application)
 	// Attach touch controls afterwards so they sit above that view.
 	ios_input_install(win);
 #endif
-	SDL_SetRenderVSync(ren, getenv("VF2_NO_VSYNC") ? 0 : 1);   // (VF2_NO_VSYNC=1: tests, as a driver forcing it off)
+	SDL_SetRenderVSync(ren, cfg.vsync && !getenv("VF2_NO_VSYNC") ? 1 : 0);
 	// The picture's shape: the chosen one, or the window's (fit: between 4:3 and 32:9)
 	auto window_aspect = [&] {
 		int w = 0, h = 0;
@@ -2329,6 +2334,17 @@ static int run_game(int argc, char **argv, bool &quit_application)
 	auto back_item = [&] { return menu_item{ "Back", "Back to the previous page.", {}, {}, [&] { menu.pop(); } }; };
 	auto display_page = [&] {
 		menu_page p{ "Display", "", {} };
+		p.items.push_back({ "V-Sync", "Present at a display refresh when supported.",
+			[&] { int mode = 0; return on_off(SDL_GetRenderVSync(ren, &mode) && mode != 0); },
+			[&](int) { if (SDL_SetRenderVSync(ren, cfg.vsync ? 0 : 1)) { cfg.vsync = !cfg.vsync; cfg_dirty = true; } } });
+		p.items.push_back({ "Interpolation limit", "Limit extra Smooth Motion pictures, leaving original game frames intact.",
+			[&] { return cfg.frame_limit < 0 ? std::string("Screen") : cfg.frame_limit == 0 ? std::string("Off") : std::to_string(cfg.frame_limit); },
+			[&](int d) {
+				static constexpr int limits[] = { -1, 0, 60, 120, 144 };
+				const auto it = std::find(std::begin(limits), std::end(limits), cfg.frame_limit);
+				cfg.frame_limit = limits[wrap(int(it - std::begin(limits)) + d, int(std::size(limits)))];
+				cfg_dirty = true;
+			} });
 		p.items.push_back({ "Fight HUD", "Show or hide health bars, names and the timer during fights.",
 			[&] { return on_off(!cfg.hud_hidden); },
 			[&](int) {
@@ -3268,7 +3284,9 @@ static int run_game(int argc, char **argv, bool &quit_application)
 			// (a picture each refresh: the screen's rate when it's faster than 120, as VF1's; only while vsync
 			// is on: off, forced so in a driver's settings, nothing paces the passes to the screen, 120 a
 			// second then, as VF1's and VF3's)
-			const double smooth_rate = smooth_limit ? 60.0 : vsync_now != 0 ? std::max(120.0, double(screen_hz_now) + 1.0) : 120.0;
+			const double standard_rate = screen_hz_now > 0 && vsync_now != 0 ? screen_hz_now : 120.0;
+			const double cap = cfg.frame_limit == 0 ? 1e6 : cfg.frame_limit < 0 ? standard_rate : std::max(60, cfg.frame_limit);
+			const double smooth_rate = smooth_limit ? std::min(60.0, cap) : cap;
 			smooth_budget = std::min(2.0, smooth_budget + double(bt - smooth_budget_t) * smooth_rate / 1e9);
 			smooth_budget_t = bt;
 			const bool unseen = !hidden && (SDL_GetWindowFlags(win) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_OCCLUDED));
