@@ -268,6 +268,7 @@ public:
 	// 1600 on EASY down to 1300 on HARDEST, the test mode's STAGE WIDTH). Written into the
 	// settings (the game takes it from there as it starts); false when there are none yet.
 	bool set_ring_width(int width);
+	void fight_cheats(int infinite, bool one_hit, bool no_time, int ring, int bird);
 	// Blanks the FREE PLAY notices (the attract's, bottom left, and the fight's FREEPLAY, top
 	// right between PUSH START BUTTON): for the PC way of playing, always free play. Checked
 	// against the data ROM; returns how many it found.
@@ -483,6 +484,8 @@ private:
 	void backdrop_smooth(int w, bool enlarge);
 	std::vector<u32> m_bd_pad, m_side_px;    // render_parts': the backdrop padded; a 4:3 screen's sides
 	int m_ring_width = 0;                   // set_ring_width's (0: by difficulty)
+	float m_ring_own = 0;
+	bool m_ring_own_kept = false;
 	bool m_draw_3d = true;   // the geometrizer and the 3D (m_geo_read_start_address is there)
 	u32 m_videocontrol = 0, m_framenum = 0;
 	bool m_render_test_mode = false, m_render_mode = false, m_render_unk = false;

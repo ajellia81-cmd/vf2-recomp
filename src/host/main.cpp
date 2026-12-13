@@ -560,6 +560,7 @@ struct settings
 	int brightness = 100;
 	int crt_colours = 0, gamma = 100;
 	bool hud_hidden = false;
+	int infinite_energy = 0, one_hit_ko = 0, no_time_limit = 0, ring_cheat = 0, jacky_bird = 0;
 	bool haptics = true;
 	int haptic_strength = 75, haptic_players = 1;
 	int secret = 0;   // Cheats > Secret character: the fighter in Akira's place (model2a::set_secret_character), 0 none
@@ -606,6 +607,11 @@ struct settings
 		num("crt_colours", crt_colours, 0, crt::N_PRESETS - 1);
 		num("gamma", gamma, crt::GAMMA_MIN, crt::GAMMA_MAX);
 		{ int hide = 0; num("hud_hidden", hide, 0, 1); hud_hidden = hide != 0; }
+		num("infinite_energy", infinite_energy, 0, 3);
+		num("one_hit_ko", one_hit_ko, 0, 1);
+		num("no_time_limit", no_time_limit, 0, 1);
+		num("ring_cheat", ring_cheat, 0, 2);
+		num("jacky_bird", jacky_bird, 0, 2);
 		flag("haptics", haptics);
 		num("haptic_strength", haptic_strength, 0, 100);
 		num("haptic_players", haptic_players, 1, 3);
@@ -679,6 +685,8 @@ struct settings
 		fprintf(f, "ios_resolution = %d\nbrightness = %d\npads_swapped = %d\n", ios_resolution, brightness, int(pads_swapped));
 		fprintf(f, "crt_colours = %d\ngamma = %d\n", crt_colours, gamma);
 		fprintf(f, "hud_hidden = %d\n", int(hud_hidden));
+		fprintf(f, "infinite_energy = %d\none_hit_ko = %d\nno_time_limit = %d\nring_cheat = %d\njacky_bird = %d\n",
+			infinite_energy, one_hit_ko, no_time_limit, ring_cheat, jacky_bird);
 		fprintf(f, "scale = %d\npicture_shape = %d\nfullscreen = %d\nframe_timings = %d\nvolume = %d\narcade_mode = %d\n"
 				"background_filter = %d\nmusic_volume = %d\neffects_volume = %d\nantialiasing = %d\nshow_fps = %d\nscreen_filter = %d\nring_size = %d\nsmooth_motion = %d\npipelined_at = %d\narcade_coins = %d\n", scale, aspect,
 				int(fullscreen), int(timings), volume, int(arcade), int(smooth_bg), music, effects, aa, int(show_fps), filter, ring, int(smooth), pipelined_at, arcade_coin);
@@ -2518,9 +2526,28 @@ static int run_game(int argc, char **argv, bool &quit_application)
 		return p;
 	};
 	// ---- cheats: the secret characters (in Akira's place) ----
+	auto fight_switches_page = [&] {
+		menu_page p{ "Fight switches", "", {} };
+		auto option = [&](const char *label, const char *help, int &value, std::vector<std::string> choices) {
+			const int count = int(choices.size());
+			p.items.push_back({ label, help,
+				[&value, choices = std::move(choices)] { return choices[value]; },
+				[&, count](int d) { value = wrap(value + d, count); cfg_dirty = true; } });
+		};
+		option("Infinite energy", "Keep the selected fighters at full energy.", cfg.infinite_energy, { "Off", "P1", "P2", "Both" });
+		option("One-hit KO", "Fighters without infinite energy start with one point of health.", cfg.one_hit_ko, { "Off", "On" });
+		option("No time limit", "Hold the round timer while the fight is active.", cfg.no_time_limit, { "Off", "On" });
+		option("Ring", "Change the ring-out boundary without changing the stage.", cfg.ring_cheat, { "Normal", "Tiny", "Huge" });
+		option("Jacky's bird", "On Jacky's stage: arcade code, one player holding it, or automatic.", cfg.jacky_bird, { "Classic", "Easy", "Always" });
+		p.items.push_back(back_item());
+		return p;
+	};
 	auto cheats_page = [&] {
 		if (!assign_before) assign_before = assignments_now();
 		menu_page p{ "Cheats: a change restarts the game when the menu closes", "", {} };
+		p.items.push_back({ "Fight switches", "Set energy, knockouts, time, ring size and Jacky's bird.",
+			[&] { return on_off(cfg.infinite_energy || cfg.one_hit_ko || cfg.no_time_limit || cfg.ring_cheat || cfg.jacky_bird); },
+			{}, [&] { menu.push(fight_switches_page()); } });
 		static const int SECRET[] = { 0, 9, 11, 12 };
 		static const char *SECRET_NAMES[] = { "Off", "Dural", "MUE", "KOJAC" };
 		p.items.push_back({ "Secret character",
@@ -3056,6 +3083,7 @@ static int run_game(int argc, char **argv, bool &quit_application)
 			m.set_draw_3d(last || sync.enabled);
 			if (test_stage >= 0 && (m.game_mode() == 7 || m.game_mode() == 8))   // VF2_STAGE (tests: the fight's stage)
 				const_cast<std::vector<u8> &>(m.workram())[0x64] = u8(test_stage);
+			m.fight_cheats(cfg.infinite_energy, cfg.one_hit_ko, cfg.no_time_limit, cfg.ring_cheat, cfg.jacky_bird);
 			m.run_frame();
 			sysinfo::note_frame();   // (on the thread that ran it)
 			m.set_draw_3d(true);
