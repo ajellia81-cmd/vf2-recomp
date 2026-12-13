@@ -561,6 +561,7 @@ struct settings
 	int crt_colours = 0, gamma = 100;
 	bool hud_hidden = false;
 	int infinite_energy = 0, one_hit_ko = 0, no_time_limit = 0, ring_cheat = 0, jacky_bird = 0;
+	int vs_stage = 0;
 	bool haptics = true;
 	int haptic_strength = 75, haptic_players = 1;
 	int secret = 0;   // Cheats > Secret character: the fighter in Akira's place (model2a::set_secret_character), 0 none
@@ -612,6 +613,7 @@ struct settings
 		num("no_time_limit", no_time_limit, 0, 1);
 		num("ring_cheat", ring_cheat, 0, 2);
 		num("jacky_bird", jacky_bird, 0, 2);
+		num("stage_select", vs_stage, 0, model2a::VS_LAST_STAGE);
 		flag("haptics", haptics);
 		num("haptic_strength", haptic_strength, 0, 100);
 		num("haptic_players", haptic_players, 1, 3);
@@ -687,6 +689,7 @@ struct settings
 		fprintf(f, "hud_hidden = %d\n", int(hud_hidden));
 		fprintf(f, "infinite_energy = %d\none_hit_ko = %d\nno_time_limit = %d\nring_cheat = %d\njacky_bird = %d\n",
 			infinite_energy, one_hit_ko, no_time_limit, ring_cheat, jacky_bird);
+		fprintf(f, "stage_select = %d\n", vs_stage);
 		fprintf(f, "scale = %d\npicture_shape = %d\nfullscreen = %d\nframe_timings = %d\nvolume = %d\narcade_mode = %d\n"
 				"background_filter = %d\nmusic_volume = %d\neffects_volume = %d\nantialiasing = %d\nshow_fps = %d\nscreen_filter = %d\nring_size = %d\nsmooth_motion = %d\npipelined_at = %d\narcade_coins = %d\n", scale, aspect,
 				int(fullscreen), int(timings), volume, int(arcade), int(smooth_bg), music, effects, aa, int(show_fps), filter, ring, int(smooth), pipelined_at, arcade_coin);
@@ -2513,6 +2516,13 @@ static int run_game(int argc, char **argv, bool &quit_application)
 			} });
 		choice("Rounds to win (vs CPU)", "Rounds needed to win a match against the computer.", ga::match_1p, [](int v) { return std::to_string(v); });
 		choice("Rounds to win (vs player)", "Rounds needed to win a match between two players.", ga::match_vs, [](int v) { return std::to_string(v); });
+		p.items.push_back({ "Stage select", "Choose the first local versus stage. Solo play keeps its own stage order.",
+			[&] {
+				if (!cfg.vs_stage) return std::string("Off");
+				if (cfg.vs_stage == model2a::VS_LAST_STAGE) return std::string("Dural");
+				return "Stage " + std::to_string(cfg.vs_stage + 1);
+			},
+			[&](int d) { cfg.vs_stage = std::clamp(cfg.vs_stage + d, 0, model2a::VS_LAST_STAGE); cfg_dirty = true; } });
 		choice("Continue", "Off ends the game when you lose to the computer.", ga::continues, [&](int v) { return on_off(v); });
 		choice("Demo sound", "Sound during the demo that plays between games.", ga::advertise_sound, [&](int v) { return on_off(v); });
 		choice("After a versus match", "Winner plays on: the winner carries on against the computer, as on the arcade. Both stop: the game ends for both players.",
@@ -3081,6 +3091,7 @@ static int run_game(int argc, char **argv, bool &quit_application)
 		// a frame run on the board: here, or on the game's thread during the present (see emu_job)
 		auto run_one = [&](bool last) {
 			m.set_draw_3d(last || sync.enabled);
+			m.select_vs_stage(cfg.vs_stage);
 			if (test_stage >= 0 && (m.game_mode() == 7 || m.game_mode() == 8))   // VF2_STAGE (tests: the fight's stage)
 				const_cast<std::vector<u8> &>(m.workram())[0x64] = u8(test_stage);
 			m.fight_cheats(cfg.infinite_energy, cfg.one_hit_ko, cfg.no_time_limit, cfg.ring_cheat, cfg.jacky_bird);

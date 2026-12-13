@@ -380,6 +380,22 @@ bool model2a::set_ring_width(int width)
 	return true;
 }
 
+void model2a::select_vs_stage(int stage)
+{
+	// Set the first versus fight's stage before the select loads its textures (mode 7).
+	// A solo game uses its own ladder: undo the temporary fight count once play starts.
+	constexpr size_t LADDER = 0x54, VERSUS = 0x56, FIGHTS = 0x5b, STAGE = 0x64, STREAK = 0xa2;
+	if (m_selected_vs_stage && game_mode() == 9) {
+		if (!m_workram[VERSUS] && m_workram[FIGHTS] == m_selected_vs_stage)
+			m_workram[FIGHTS] = 0;
+		m_selected_vs_stage = 0;
+	}
+	if (stage < 1 || stage > VS_LAST_STAGE || game_mode() != 6 ||
+		m_workram[FIGHTS] || m_workram[STREAK] || m_workram[LADDER] != 1) return;
+	m_workram[FIGHTS] = m_workram[STAGE] = u8(stage);
+	m_selected_vs_stage = stage;
+}
+
 // Cheats > Fight switches, in work RAM (found with a scratch watcher like tools/vf2detect and the program's own code):
 //   the fighters' records at [0x500804] and [0x500808] (0x510980 and 0x512980), each one's energy at +0x1ac (16-bit),
 //   the round's full energy at 0x5000a0 (what the round starts them with, 0xbb20; the "perfect" checks it at 0xe95c),
@@ -614,6 +630,7 @@ void model2a::reset()
 {
 	render_wait();
 	m_ring_own_kept = false;
+	m_selected_vs_stage = 0;
 	m_cur_2d.reset();   // (what was kept for drawing pictures again belongs to the run before)
 	m_video->smooth_reset();
 	m_last_pic.reset();
