@@ -3837,6 +3837,7 @@ static int run_game(int argc, char **argv, bool &quit_application)
 #endif
 	screen_glass.clear();
 	gpu_pic.free();
+	crt_paint.release();
 	SDL_Quit();
 	return native_video_error ? 1 : 0;
 }
