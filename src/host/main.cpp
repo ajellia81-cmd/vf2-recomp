@@ -148,6 +148,7 @@
 #include "backgrounds.h"
 #include "gpu_picture.h"
 #include "display_color.h"
+#include "present_rate.h"
 #include "crt_colours.h"
 #include "screen_filter.h"
 #include "../gpu/gpu3d.h"
@@ -2162,6 +2163,8 @@ static int run_game(int argc, char **argv, bool &quit_application)
 	// lowered again in this run.
 	float test_screen_hz = 0;   // VF2_SCREEN_HZ=n: tests, the governor's screen as n Hz
 	float screen_hz_now = 0;    // (the screen's refresh as the last 2 s window found it: Auto's spare passes)
+	double reported_hz = 0;
+	PresentRate present_rate("VF2_TEST_SCREEN_HZ");
 	int vsync_now = -1;         // (the renderer's vsync as it reports it, looked at with the refresh: -1 not yet)
 	uint64_t gov_from = UINT64_MAX;
 	double test_load_ms = 0, test_load_s = 0;   // VF2_TEST_LOAD=ms:s (tests: a slow start)
@@ -3578,6 +3581,9 @@ static int run_game(int argc, char **argv, bool &quit_application)
 		}
 		const uint64_t tp = SDL_GetTicksNS();
 		SDL_RenderPresent(ren);
+		present_rate.sleep_after_present();
+		present_rate.after_present(tp, reported_hz, vsync_now == 1 && !hidden);
+		if (reported_hz > 0 && !hidden) screen_hz_now = float(present_rate.rate(reported_hz));
 		pace.present += SDL_GetTicksNS() - tp;
 		pace.passes++;
 		if (!shown) {
@@ -3694,10 +3700,13 @@ static int run_game(int argc, char **argv, bool &quit_application)
 			float screen_hz = hidden ? 120 : 60;
 			if (const SDL_DisplayMode *dm = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(win))) if (!hidden && dm->refresh_rate > 0) screen_hz = dm->refresh_rate;
 			if (test_screen_hz > 0) screen_hz = test_screen_hz;
+			if (!hidden) screen_hz = float(present_rate.said_hz(screen_hz));
+			if (screen_hz != reported_hz) { present_rate.reset(); reported_hz = screen_hz; }
+			screen_hz = float(present_rate.rate(reported_hz));
 			screen_hz_now = screen_hz;
 			{   // (the log says when it's on or off)
 				int vs = 0;
-				const int on = SDL_GetRenderVSync(ren, &vs) && vs != 0;
+				const int on = present_rate.faked() || (SDL_GetRenderVSync(ren, &vs) && vs != 0);
 				if (on != vsync_now) fprintf(stderr, "vsync: %s\n", on ? "on" : "off (smooth pictures 120 a second, not one each refresh)");
 				vsync_now = on;
 			}
