@@ -9,7 +9,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   ios:
-    if: github.repository == 'ajellia81-cmd/vf2-recomp' && github.run_attempt == 1 && contains(github.event.head_commit.message, '[vf-offline-ipa]')
+    if: github.repository == 'ajellia81-cmd/vf2-recomp' && github.event.repository.private == false && github.run_attempt == 1 && contains(github.event.head_commit.message, '[vf2-colour-ipa]')
     runs-on: macos-15
     timeout-minutes: 60
     steps:
@@ -71,6 +71,14 @@ jobs:
         run: |
           xcrun clang++ -std=c++20 -O2 -I"$(brew --prefix sdl3)/include" tools/checks/touch_menu.cpp -o ios/build/touch-menu
           ios/build/touch-menu
+      - name: Compile iOS display colour shader
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          src=Path('ios/Sources/VF2ScreenColours.mm').read_text()
+          Path('ios/build/vf2-display-colour.metal').write_text(src.split('R"MSL(',1)[1].split(')MSL"',1)[0])
+          PY
+          xcrun --sdk iphoneos metal -c ios/build/vf2-display-colour.metal -o ios/build/vf2-display-colour.air
       - name: Compile unsigned iPhone app (no archive or export)
         run: |
           xcodebuild -project ios/VF2Recomp.xcodeproj -scheme VF2Recomp \
@@ -109,11 +117,11 @@ jobs:
             done
             return 1
           }
-          tag="vf2-ios-offline-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          tag="vf2-ios-colour-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           id=$(gh api -X POST "repos/$GITHUB_REPOSITORY/releases" -f tag_name="$tag" -f target_commitish="$GITHUB_SHA" -f name="$tag" -F draft=true --jq 'select(.draft == true) | .id')
           test -n "$id"
           require_anonymous_404 "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/$id"
-          asset=$(gh api -X POST "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$id/assets?name=VirtuaFighter2-iOS-offline-unsigned.ipa" -H 'Content-Type: application/octet-stream' --input "$ipa" --jq 'select(.state == "uploaded") | .id')
+          asset=$(gh api -X POST "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$id/assets?name=VirtuaFighter2-iOS-display-colours-unsigned.ipa" -H 'Content-Type: application/octet-stream' --input "$ipa" --jq 'select(.state == "uploaded") | .id')
           test -n "$asset"
           test "$(gh api "repos/$GITHUB_REPOSITORY/releases/$id" --jq '.draft')" = true
           require_anonymous_404 "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/$asset"
