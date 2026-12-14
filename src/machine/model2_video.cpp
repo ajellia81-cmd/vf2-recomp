@@ -304,7 +304,7 @@ inline bool model2_video::check_culling(raster_state *raster, u32 attr, float mi
 		return true;
 
 	/* if the minimum z value is bigger than the master z clip value, don't render */
-	if (raster->master_z_clip != 0xff && (int32_t)(1.0 / min_z) > raster->master_z_clip)
+	if (raster->master_z_clip != 0xff && (int32_t)(1.0 / min_z) > raster->master_z_clip && raster->fc_near <= 0)   // (the free camera: its near plane)
 		return true;
 
 	/* if the maximum z value is < 0 then we can safely clip the entire polygon */
@@ -361,7 +361,111 @@ void model2_video::model2_3d_zclip_w(u32 data)
 // TODO: only Sky Target seems to use this for unknown purpose
 u32 model2_video::polygon_count_r()
 {
+	m_polygon_count_reads++;
+	m_polygon_count_sum = (m_polygon_count_sum ^ m_raster->poly_list_index) * 0x100000001b3ull;   // (tests: what the game read)
 	return m_raster->poly_list_index;
+}
+
+void model2_video::get_regs(int16_t &xoffset, int16_t &yoffset, u8 &zclip) const
+{
+	xoffset = m_crtc_xoffset;
+	yoffset = m_crtc_yoffset;
+	zclip = m_raster->master_z_clip;
+}
+
+void model2_video::set_regs(int16_t xoffset, int16_t yoffset, u8 zclip)
+{
+	m_crtc_xoffset = xoffset;
+	m_crtc_yoffset = yoffset;
+	m_renderer->set_xoffset(xoffset);
+	m_renderer->set_yoffset(yoffset);
+	m_raster->master_z_clip = zclip;
+}
+
+void model2_video::power_on()
+{
+	u16 *const texture_rom = m_raster->texture_rom;
+	const u32 texture_mask = m_raster->texture_rom_mask;
+	u32 *const polygon_rom = m_geo->polygon_rom;
+	const u32 polygon_mask = m_geo->polygon_rom_mask;
+	m_raster = std::make_unique<raster_state>();
+	m_raster->texture_rom = texture_rom;
+	m_raster->texture_rom_mask = texture_mask;
+	m_geo = std::make_unique<geo_state>();
+	m_geo->state = this;
+	m_geo->raster = m_raster.get();
+	m_geo->polygon_rom = polygon_rom;
+	m_geo->polygon_rom_mask = polygon_mask;
+	m_geo_read_start_address = 0;
+	set_regs(0, 0, 0);
+	m_render_done = false;
+	m_render_test_mode = false;
+	std::fill(std::begin(m_shown), std::end(m_shown), -1);
+	for (int p = 0; p < 4; p++) m_pictures[p].deferred = false;
+	m_deferred = false;
+	smooth_reset();
+	m_geo_keeps.clear();
+	m_geo_keep_next = 0;   // (the ring filled from its first slot again: each save in the slot just made until it's full)
+}
+
+// (the rasterizer's part: its registers as a list leaves them, as smooth_record_start keeps them, and its RAMs)
+struct model2_video::geo_keep
+{
+	uint64_t key = 0;
+	geo_state geo;
+	int16_t viewport[4]; bool widened; int16_t center[4][2]; u16 center_sel; u32 reverse; s32 z_adjust;
+	u32 cur_command; u32 command_buffer[32]; u32 command_index; u8 cur_window;
+	plane clip_plane[4][4];
+	u16 texture_ram[0x10000];
+	u8 log_ram[0x8000];
+};
+
+void model2_video::keep_geo(uint64_t key)
+{
+	constexpr size_t KEEPS = 40;   // (more saves than a rollback goes back over: the session saves each frame, 15 frames back at the most)
+	if (m_geo_keeps.size() < KEEPS) m_geo_keeps.push_back(std::make_unique<geo_keep>());
+	geo_keep &k = *m_geo_keeps[m_geo_keep_next++ % m_geo_keeps.size()];
+	const raster_state &ra = *m_raster;
+	k.key = key;
+	k.geo = *m_geo;
+	memcpy(k.viewport, ra.viewport, sizeof k.viewport);
+	k.widened = ra.widened;
+	memcpy(k.center, ra.center, sizeof k.center);
+	k.center_sel = ra.center_sel;
+	k.reverse = ra.reverse;
+	k.z_adjust = ra.z_adjust;
+	k.cur_command = ra.cur_command;
+	memcpy(k.command_buffer, ra.command_buffer, sizeof k.command_buffer);
+	k.command_index = ra.command_index;
+	k.cur_window = ra.cur_window;
+	for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) k.clip_plane[i][j] = ra.clip_plane[i][j];
+	memcpy(k.texture_ram, ra.texture_ram, sizeof k.texture_ram);
+	memcpy(k.log_ram, ra.log_ram, sizeof k.log_ram);
+}
+
+bool model2_video::restore_geo(uint64_t key)
+{
+	for (const auto &p : m_geo_keeps) {
+		if (p->key != key) continue;
+		const geo_keep &k = *p;
+		raster_state &ra = *m_raster;
+		*m_geo = k.geo;   // (its raster, polygon ROM and owner the same as the live one's)
+		memcpy(ra.viewport, k.viewport, sizeof k.viewport);
+		ra.widened = k.widened;
+		memcpy(ra.center, k.center, sizeof k.center);
+		ra.center_sel = k.center_sel;
+		ra.reverse = k.reverse;
+		ra.z_adjust = k.z_adjust;
+		ra.cur_command = k.cur_command;
+		memcpy(ra.command_buffer, k.command_buffer, sizeof k.command_buffer);
+		ra.command_index = k.command_index;
+		ra.cur_window = k.cur_window;
+		for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) ra.clip_plane[i][j] = k.clip_plane[i][j];
+		memcpy(ra.texture_ram, k.texture_ram, sizeof k.texture_ram);
+		memcpy(ra.log_ram, k.log_ram, sizeof k.log_ram);
+		return true;
+	}
+	return false;
 }
 
 // What screen_update draws between the tile layers' two passes, worked out when MAME does it
@@ -482,7 +586,7 @@ void model2_video::set_scale(int scale)
 
 void model2_video::set_ext(int ext)
 {
-	ext = std::clamp(ext, 0, 512);
+	ext = std::clamp(ext, 0, 1408);   // (80:9: 1,405)
 	if (ext == m_ext) return;
 	m_ext = ext;
 	m_renderer->allocate(m_scale, ext);
@@ -538,7 +642,7 @@ template <unsigned NumVerts>
 void model2_video::model2_3d_process_polygon(raster_state *raster, u32 attr)
 {
 	quad_m2 object;
-	u16 *th, *tp;
+	// (the texture points and header: read through tpr and thr below)
 	int32_t tho;
 	u32 i;
 	bool cull;
@@ -590,37 +694,32 @@ void model2_video::model2_3d_process_polygon(raster_state *raster, u32 attr)
 
 	/* read in the texture information */
 
-	/* texture point data */
-	if (raster->command_buffer[0] & 0x800000)
-		tp = &raster->texture_ram[raster->command_buffer[0] & 0xffff];
-	else
-		tp = &raster->texture_rom[raster->command_buffer[0] & raster->texture_rom_mask];
-
-	object.v[0].pv = *tp++;
-	object.v[0].pu = *tp++;
-	object.v[1].pv = *tp++;
-	object.v[1].pu = *tp++;
-	object.v[2].pv = *tp++;
-	object.v[2].pu = *tp++;
+	/* texture point data (each word's address kept to the memory, as the first's: points at its end, a display list
+	   from a snapshot's RAM, read past it) */
+	const u32 tpa = raster->command_buffer[0];
+	auto tpr = [&](u32 k) -> u16 { return tpa & 0x800000 ? raster->texture_ram[(tpa + k) & 0xffff] : raster->texture_rom[(tpa + k) & raster->texture_rom_mask]; };
+	object.v[0].pv = tpr(0);
+	object.v[0].pu = tpr(1);
+	object.v[1].pv = tpr(2);
+	object.v[1].pu = tpr(3);
+	object.v[2].pv = tpr(4);
+	object.v[2].pu = tpr(5);
 	if (NumVerts == 4)
 	{
-		object.v[3].pv = *tp++;
-		object.v[3].pu = *tp++;
+		object.v[3].pv = tpr(6);
+		object.v[3].pu = tpr(7);
 	}
 
 	/* update the address */
 	raster->command_buffer[0] += NumVerts * 2;
 
-	/* texture header data */
-	if (raster->command_buffer[1] & 0x800000)
-		th = &raster->texture_ram[raster->command_buffer[1] & 0xffff];
-	else
-		th = &raster->texture_rom[raster->command_buffer[1] & raster->texture_rom_mask];
-
-	object.texheader[0] = *th++;
-	object.texheader[1] = *th++;
-	object.texheader[2] = *th++;
-	object.texheader[3] = *th++;
+	/* texture header data (as the points') */
+	const u32 tha = raster->command_buffer[1];
+	auto thr = [&](u32 k) -> u16 { return tha & 0x800000 ? raster->texture_ram[(tha + k) & 0xffff] : raster->texture_rom[(tha + k) & raster->texture_rom_mask]; };
+	object.texheader[0] = thr(0);
+	object.texheader[1] = thr(1);
+	object.texheader[2] = thr(2);
+	object.texheader[3] = thr(3);
 
 	/* extract the texture header offset */
 	tho = (attr >> 12) & 0x1f;
@@ -640,7 +739,7 @@ void model2_video::model2_3d_process_polygon(raster_state *raster, u32 attr)
 	object.texlod += raster->log_ram[raster->command_buffer[10] & 0x7fff];
 
 	/* determine whether we can cull this polygon */
-	cull = check_culling(raster,attr,min_z,max_z);
+	cull = check_culling(raster,attr,min_z,max_z) || raster->build_tint == 1;   // (the build's: not on yet)
 
 	/* set the object's z value */
 	switch ((attr >> 10) & 3)
@@ -672,6 +771,22 @@ void model2_video::model2_3d_process_polygon(raster_state *raster, u32 attr)
 
 		clipped_verts = NumVerts;
 
+		// the free camera's near plane: what comes too close (behind the eye, or nearly at it, where the projection
+		// blows up) clipped off, and the polygon sorted by what's left of it
+		if (raster->fc_near > 0 && min_z < raster->fc_near) {
+			plane near_plane;
+			near_plane.normal.pz = 1.0f;
+			near_plane.distance = raster->fc_near;
+			clipped_verts = clip_polygon(verts_in, clipped_verts, verts_out, near_plane);
+			for (int j = 0; j < clipped_verts; j++)
+				verts_in[j] = verts_out[j];
+			if (clipped_verts > 2 && ((attr >> 10) & 3) != 0 && ((attr >> 10) & 3) != 3) {
+				float lo = verts_in[0].pz, hi = verts_in[0].pz;
+				for (int j = 1; j < clipped_verts; j++) { lo = std::min(lo, verts_in[j].pz); hi = std::max(hi, verts_in[j].pz); }
+				zvalue = raster->polygon_z = ((attr >> 10) & 3) == 1 ? lo : hi;
+			}
+		}
+
 		/* do clipping */
 		for (int i = 0; i < 4; i++)
 		{
@@ -680,7 +795,7 @@ void model2_video::model2_3d_process_polygon(raster_state *raster, u32 attr)
 				verts_in[j] = verts_out[j];
 		}
 
-		if (clipped_verts > 2)
+		if (clipped_verts > 2 && raster->poly_list_index < MAX_POLYGONS - 1)   // (a full list: the polygon left out, not the process stopped (MAME's fatal error), as a display list from a snapshot's RAM can fill it)
 		{
 			polygon *zpoly;
 
@@ -693,11 +808,6 @@ void model2_video::model2_3d_process_polygon(raster_state *raster, u32 attr)
 			/* go through the clipped vertex list, adding polygons */
 			polygon *poly = &raster->poly_list[raster->poly_list_index++];
 
-			if (raster->poly_list_index >= MAX_POLYGONS)
-			{
-				fatalerror("SEGA 3D: Max polygon limit exceeded\n");
-			}
-
 			/* copy the object information */
 			poly->z = object.z;
 			poly->texheader[0] = object.texheader[0];
@@ -706,6 +816,8 @@ void model2_video::model2_3d_process_polygon(raster_state *raster, u32 attr)
 			poly->texheader[3] = object.texheader[3];
 			poly->luma = object.luma;
 			poly->texlod = object.texlod;
+			poly->build = raster->build_tint;
+			poly->hue = raster->hue;
 
 			/* set the viewport */
 			poly->viewport[0] = raster->viewport[0];
@@ -825,6 +937,24 @@ void model2_renderer::prepare(polygon *poly, const rectangle &cliprect, model2_v
 			out.v[i].pu = out.v[i].pu * out.v[i].pz * (1.0f / 8.0f);
 			out.v[i].pv = out.v[i].pv * out.v[i].pz * (1.0f / 8.0f);
 		}
+	}
+
+	// (a random fighter's hair: its palette colour in its own hue, hair_colour)
+	// (only the head's colours shared between the cast: luma table 0, its palette colour a colour (hair, bands, hoods); the
+	// fighter's own (its face's details, 1; its skin's ramp, 2 and on) as they are)
+	extra.pal = 0;
+	if (poly->hue >= 0 && (poly->texheader[1] & 0xff) == 0 && (renderer & 2)) {
+		const u32 hc = model2_video::hair_colour(u16(m_state.m_palram[extra.colorbase + 0x1000] & 0x7fff), poly->hue);
+		extra.pal = u16(hc);
+		if (hc >> 16) extra.luma = u16(std::min<u32>(u32(extra.luma) * (hc >> 16) / 16, 0xffff));
+	}
+	// (Cheats' random fighters' build: a polygon landing (white), or on but grey (its light's grey): drawn solid)
+	if (poly->build >= 2) {
+		const u32 v = poly->build == 2 ? 255u : 64u + (u32(poly->luma) * 9 >> 4);
+		out.renderer = 0;
+		extra.checker = 0;
+		extra.build_rgb = rgb_t(v, v, poly->build == 2 ? 255u : v + 6 > 255 ? 255u : v + 6);
+		for (int i = 0; i < poly->num_vertices; i++) out.v[i] = poly->v[i];   // (as a solid one's: not 1/z, u/z, v/z)
 	}
 
 	// the rows it can reach, for skipping the bands it can't (none if a position isn't a number)
@@ -961,9 +1091,10 @@ void model2_video::export_list(const std::vector<drawn_poly> &list, std::vector<
 		g.checker = d.extra.checker;
 		g.vp[0] = int16_t(d.vp.min_x); g.vp[1] = int16_t(d.vp.max_x); g.vp[2] = int16_t(d.vp.min_y); g.vp[3] = int16_t(d.vp.max_y);
 		const m2_poly_extra_data &e = d.extra;
+		if (e.build_rgb) { g.renderer = 0; g.colour = e.build_rgb | 0xff000000u; continue; }   // (the random fighters' build)
 		if (!(d.renderer & 2)) {
 			// draw_scanline_solid's colour
-			const u32 c = m_palram[e.colorbase + 0x1000] & 0xffff, l = e.luma >> 2;
+			const u32 c = e.pal ? e.pal & 0x7fff : m_palram[e.colorbase + 0x1000] & 0xffff, l = e.luma >> 2;
 			const u32 r = m_colorxlat[0x0000 / 2 + (((c >> 0) & 0x1f) << 8) + l] & 0xff;
 			const u32 gg = m_colorxlat[0x4000 / 2 + (((c >> 5) & 0x1f) << 8) + l] & 0xff;
 			const u32 b = m_colorxlat[0x8000 / 2 + (((c >> 10) & 0x1f) << 8) + l] & 0xff;
@@ -971,7 +1102,7 @@ void model2_video::export_list(const std::vector<drawn_poly> &list, std::vector<
 			continue;
 		}
 		for (int i = 0; i < d.num_vertices; i++) { g.z[i] = d.v[i].pz; g.u[i] = d.v[i].pu; g.v[i] = d.v[i].pv; }
-		g.pal = u16(m_palram[e.colorbase + 0x1000] & 0x7fff);
+		g.pal = e.pal ? u16(e.pal & 0x7fff) : u16(m_palram[e.colorbase + 0x1000] & 0x7fff);
 		g.lumabase = u16(e.lumabase);
 		g.luma = e.luma;
 		g.texlod = e.texlod;
@@ -1476,9 +1607,9 @@ void model2_video::model2_3d_push(raster_state *raster, u32 input)
 			}
 			break;
 
-			default:
+			default:   // (a command it hasn't: dropped, not the process stopped (MAME's fatal error); the game's lists have none)
 			{
-				fatalerror("SEGA 3D: Unknown rasterizer command %08x\n", raster->cur_command);
+				raster->cur_command = 0;
 			}
 		}
 	}
@@ -1509,6 +1640,13 @@ void model2_video::model2_3d_push(raster_state *raster, u32 input)
  *******************************************/
 
 /* Parse Polygons: Normals Present, No Specular case */
+// The geometrizer's reads of a display list's words, and of an object's in polygon RAM or ROM: none past the end of the
+// memory they're in (m_geo_end), whatever counts and addresses the list holds (a snapshot's RAM can hold anything; MAME's
+// read on past them). Past the end: zeros, and the loops over counts stop. The game's lists never get there: the same
+// words and polygons as before
+#define GEO_NEXT(p) ((p) < m_geo_end ? *(p)++ : 0u)
+#define GEO_SKIP(p, n) (m_geo_end - (p) > ptrdiff_t(n) ? (p) + (n) : m_geo_end)
+
 void model2_video::geo_parse_np_ns(geo_state *geo, u32 *input, u32 count)
 {
 	raster_state *raster = geo->raster;
@@ -1516,9 +1654,9 @@ void model2_video::geo_parse_np_ns(geo_state *geo, u32 *input, u32 count)
 	u32  attr, i;
 
 	/* read the 1st point */
-	point.x = u2f(*input++);
-	point.y = u2f(*input++);
-	point.pz = u2f(*input++);
+	point.x = u2f(GEO_NEXT(input));
+	point.y = u2f(GEO_NEXT(input));
+	point.pz = u2f(GEO_NEXT(input));
 
 	/* transform with the current matrix */
 	transform_point(&point, geo->matrix);
@@ -1532,9 +1670,9 @@ void model2_video::geo_parse_np_ns(geo_state *geo, u32 *input, u32 count)
 	model2_3d_push(raster, f2u(point.pz) >> 8);
 
 	/* read the 2nd point */
-	point.x = u2f(*input++);
-	point.y = u2f(*input++);
-	point.pz = u2f(*input++);
+	point.x = u2f(GEO_NEXT(input));
+	point.y = u2f(GEO_NEXT(input));
+	point.pz = u2f(GEO_NEXT(input));
 
 	/* transform with the current matrix */
 	transform_point(&point, geo->matrix);
@@ -1548,18 +1686,19 @@ void model2_video::geo_parse_np_ns(geo_state *geo, u32 *input, u32 count)
 	model2_3d_push(raster, f2u(point.pz) >> 8);
 
 	/* loop through the following links */
-	for (i = 0; i < count; i++)
+	for (i = 0; i < count && input < m_geo_end; i++)
 	{
+		if (m_build_obj.side >= 0) raster->build_tint = build_tint(i);   // (the random fighters' build)
 		/* read in the attributes */
-		attr = *input++;
+		attr = GEO_NEXT(input);
 
 		/* push to the 3d rasterizer */
 		model2_3d_push(raster, attr & 0x0003ffff);
 
 		/* read in the normal */
-		normal.x = u2f(*input++);
-		normal.y = u2f(*input++);
-		normal.pz = u2f(*input++);
+		normal.x = u2f(GEO_NEXT(input));
+		normal.y = u2f(GEO_NEXT(input));
+		normal.pz = u2f(GEO_NEXT(input));
 
 		/* transform with the current matrix */
 		transform_vector(&normal, geo->matrix);
@@ -1572,9 +1711,9 @@ void model2_video::geo_parse_np_ns(geo_state *geo, u32 *input, u32 count)
 			texture_parameter * texparam;
 
 			/* read in the next point */
-			point.x = u2f(*input++);
-			point.y = u2f(*input++);
-			point.pz = u2f(*input++);
+			point.x = u2f(GEO_NEXT(input));
+			point.y = u2f(GEO_NEXT(input));
+			point.pz = u2f(GEO_NEXT(input));
 
 			/* transform with the current matrix */
 			transform_point(&point, geo->matrix);
@@ -1624,9 +1763,9 @@ void model2_video::geo_parse_np_ns(geo_state *geo, u32 *input, u32 count)
 			if (attr & 1)
 			{
 				/* read in the next point */
-				point.x = u2f(*input++);
-				point.y = u2f(*input++);
-				point.pz = u2f(*input++);
+				point.x = u2f(GEO_NEXT(input));
+				point.y = u2f(GEO_NEXT(input));
+				point.pz = u2f(GEO_NEXT(input));
 
 				/* transform with the current matrix */
 				transform_point(&point, geo->matrix);
@@ -1642,7 +1781,7 @@ void model2_video::geo_parse_np_ns(geo_state *geo, u32 *input, u32 count)
 			else /* triangle */
 			{
 				/* skip the next 3 points */
-				input += 3;
+				input = GEO_SKIP(input, 3);
 			}
 		}
 		else /* we're done */
@@ -1663,9 +1802,9 @@ void model2_video::geo_parse_np_s(geo_state *geo, u32 *input, u32 count)
 	u32  attr, i;
 
 	/* read the 1st point */
-	point.x = u2f(*input++);
-	point.y = u2f(*input++);
-	point.pz = u2f(*input++);
+	point.x = u2f(GEO_NEXT(input));
+	point.y = u2f(GEO_NEXT(input));
+	point.pz = u2f(GEO_NEXT(input));
 
 	/* transform with the current matrix */
 	transform_point(&point, geo->matrix);
@@ -1679,9 +1818,9 @@ void model2_video::geo_parse_np_s(geo_state *geo, u32 *input, u32 count)
 	model2_3d_push(raster, f2u(point.pz) >> 8);
 
 	/* read the 2nd point */
-	point.x = u2f(*input++);
-	point.y = u2f(*input++);
-	point.pz = u2f(*input++);
+	point.x = u2f(GEO_NEXT(input));
+	point.y = u2f(GEO_NEXT(input));
+	point.pz = u2f(GEO_NEXT(input));
 
 	/* transform with the current matrix */
 	transform_point(&point, geo->matrix);
@@ -1695,18 +1834,19 @@ void model2_video::geo_parse_np_s(geo_state *geo, u32 *input, u32 count)
 	model2_3d_push(raster, f2u(point.pz) >> 8);
 
 	/* loop through the following links */
-	for (i = 0; i < count; i++)
+	for (i = 0; i < count && input < m_geo_end; i++)
 	{
+		if (m_build_obj.side >= 0) raster->build_tint = build_tint(i);   // (the random fighters' build)
 		/* read in the attributes */
-		attr = *input++;
+		attr = GEO_NEXT(input);
 
 		/* push to the 3d rasterizer */
 		model2_3d_push(raster, attr & 0x0003ffff);
 
 		/* read in the normal */
-		normal.x = u2f(*input++);
-		normal.y = u2f(*input++);
-		normal.pz = u2f(*input++);
+		normal.x = u2f(GEO_NEXT(input));
+		normal.y = u2f(GEO_NEXT(input));
+		normal.pz = u2f(GEO_NEXT(input));
 
 		/* transform with the current matrix */
 		transform_vector(&normal, geo->matrix);
@@ -1719,9 +1859,9 @@ void model2_video::geo_parse_np_s(geo_state *geo, u32 *input, u32 count)
 			texture_parameter * texparam;
 
 			/* read in the next point */
-			point.x = u2f(*input++);
-			point.y = u2f(*input++);
-			point.pz = u2f(*input++);
+			point.x = u2f(GEO_NEXT(input));
+			point.y = u2f(GEO_NEXT(input));
+			point.pz = u2f(GEO_NEXT(input));
 
 			/* transform with the current matrix */
 			transform_point(&point, geo->matrix);
@@ -1780,9 +1920,9 @@ void model2_video::geo_parse_np_s(geo_state *geo, u32 *input, u32 count)
 			if (attr & 1)
 			{
 				/* read in the next point */
-				point.x = u2f(*input++);
-				point.y = u2f(*input++);
-				point.pz = u2f(*input++);
+				point.x = u2f(GEO_NEXT(input));
+				point.y = u2f(GEO_NEXT(input));
+				point.pz = u2f(GEO_NEXT(input));
 
 				/* transform with the current matrix */
 				transform_point(&point, geo->matrix);
@@ -1798,7 +1938,7 @@ void model2_video::geo_parse_np_s(geo_state *geo, u32 *input, u32 count)
 			else /* triangle */
 			{
 				/* skip the next 3 points */
-				input += 3;
+				input = GEO_SKIP(input, 3);
 			}
 		}
 		else /* we're done */
@@ -1819,9 +1959,9 @@ void model2_video::geo_parse_nn_ns(geo_state *geo, u32 *input, u32 count)
 	u32  attr, i;
 
 	/* read the 1st point */
-	point.x = u2f(*input++);
-	point.y = u2f(*input++);
-	point.pz = u2f(*input++);
+	point.x = u2f(GEO_NEXT(input));
+	point.y = u2f(GEO_NEXT(input));
+	point.pz = u2f(GEO_NEXT(input));
 
 	/* transform with the current matrix */
 	transform_point(&point, geo->matrix);
@@ -1838,9 +1978,9 @@ void model2_video::geo_parse_nn_ns(geo_state *geo, u32 *input, u32 count)
 	model2_3d_push(raster, f2u(point.pz) >> 8);
 
 	/* read the 2nd point */
-	point.x = u2f(*input++);
-	point.y = u2f(*input++);
-	point.pz = u2f(*input++);
+	point.x = u2f(GEO_NEXT(input));
+	point.y = u2f(GEO_NEXT(input));
+	point.pz = u2f(GEO_NEXT(input));
 
 	/* transform with the current matrix */
 	transform_point(&point, geo->matrix);
@@ -1857,10 +1997,11 @@ void model2_video::geo_parse_nn_ns(geo_state *geo, u32 *input, u32 count)
 	model2_3d_push(raster, f2u(point.pz) >> 8);
 
 	/* loop through the following links */
-	for (i = 0; i < count; i++)
+	for (i = 0; i < count && input < m_geo_end; i++)
 	{
+		if (m_build_obj.side >= 0) raster->build_tint = build_tint(i);   // (the random fighters' build)
 		/* read in the attributes */
-		attr = *input++;
+		attr = GEO_NEXT(input);
 
 		/* push to the 3d rasterizer */
 		model2_3d_push(raster, attr & 0x0003ffff);
@@ -1873,12 +2014,12 @@ void model2_video::geo_parse_nn_ns(geo_state *geo, u32 *input, u32 count)
 			texture_parameter * texparam;
 
 			/* Skip normal */
-			input += 3;
+			input = GEO_SKIP(input, 3);
 
 			/* read in the next point */
-			point.x = u2f(*input++);
-			point.y = u2f(*input++);
-			point.pz = u2f(*input++);
+			point.x = u2f(GEO_NEXT(input));
+			point.y = u2f(GEO_NEXT(input));
+			point.pz = u2f(GEO_NEXT(input));
 
 			/* transform with the current matrix */
 			transform_point(&point, geo->matrix);
@@ -1937,9 +2078,9 @@ void model2_video::geo_parse_nn_ns(geo_state *geo, u32 *input, u32 count)
 			if (attr & 1)
 			{
 				/* read in the next point */
-				point.x = u2f(*input++);
-				point.y = u2f(*input++);
-				point.pz = u2f(*input++);
+				point.x = u2f(GEO_NEXT(input));
+				point.y = u2f(GEO_NEXT(input));
+				point.pz = u2f(GEO_NEXT(input));
 
 				/* transform with the current matrix */
 				transform_point(&point, geo->matrix);
@@ -1958,7 +2099,7 @@ void model2_video::geo_parse_nn_ns(geo_state *geo, u32 *input, u32 count)
 			else
 			{
 				/* skip the next 3 points */
-				input += 3;
+				input = GEO_SKIP(input, 3);
 
 				/* for triangles, the rope of P1(n) is achieved by P0(n-1) (linktype 3) */
 				p3.x = p2.x; p3.y = p2.y; p3.pz = p2.pz;
@@ -2009,9 +2150,9 @@ void model2_video::geo_parse_nn_s(geo_state *geo, u32 *input, u32 count)
 	u32  attr, i;
 
 	/* read the 1st point */
-	point.x = u2f(*input++);
-	point.y = u2f(*input++);
-	point.pz = u2f(*input++);
+	point.x = u2f(GEO_NEXT(input));
+	point.y = u2f(GEO_NEXT(input));
+	point.pz = u2f(GEO_NEXT(input));
 
 	/* transform with the current matrix */
 	transform_point(&point, geo->matrix);
@@ -2028,9 +2169,9 @@ void model2_video::geo_parse_nn_s(geo_state *geo, u32 *input, u32 count)
 	model2_3d_push(raster, f2u(point.pz) >> 8);
 
 	/* read the 2nd point */
-	point.x = u2f(*input++);
-	point.y = u2f(*input++);
-	point.pz = u2f(*input++);
+	point.x = u2f(GEO_NEXT(input));
+	point.y = u2f(GEO_NEXT(input));
+	point.pz = u2f(GEO_NEXT(input));
 
 	/* transform with the current matrix */
 	transform_point(&point, geo->matrix);
@@ -2047,10 +2188,11 @@ void model2_video::geo_parse_nn_s(geo_state *geo, u32 *input, u32 count)
 	model2_3d_push(raster, f2u(point.pz) >> 8);
 
 	/* loop through the following links */
-	for (i = 0; i < count; i++)
+	for (i = 0; i < count && input < m_geo_end; i++)
 	{
+		if (m_build_obj.side >= 0) raster->build_tint = build_tint(i);   // (the random fighters' build)
 		/* read in the attributes */
-		attr = *input++;
+		attr = GEO_NEXT(input);
 
 		/* push to the 3d rasterizer */
 		model2_3d_push(raster, attr & 0x0003ffff);
@@ -2063,12 +2205,12 @@ void model2_video::geo_parse_nn_s(geo_state *geo, u32 *input, u32 count)
 			texture_parameter * texparam;
 
 			/* Skip normal */
-			input += 3;
+			input = GEO_SKIP(input, 3);
 
 			/* read in the next point */
-			point.x = u2f(*input++);
-			point.y = u2f(*input++);
-			point.pz = u2f(*input++);
+			point.x = u2f(GEO_NEXT(input));
+			point.y = u2f(GEO_NEXT(input));
+			point.pz = u2f(GEO_NEXT(input));
 
 			/* transform with the current matrix */
 			transform_point(&point, geo->matrix);
@@ -2136,9 +2278,9 @@ void model2_video::geo_parse_nn_s(geo_state *geo, u32 *input, u32 count)
 			if (attr & 1)
 			{
 				/* read in the next point */
-				point.x = u2f(*input++);
-				point.y = u2f(*input++);
-				point.pz = u2f(*input++);
+				point.x = u2f(GEO_NEXT(input));
+				point.y = u2f(GEO_NEXT(input));
+				point.pz = u2f(GEO_NEXT(input));
 
 				/* transform with the current matrix */
 				transform_point(&point, geo->matrix);
@@ -2157,7 +2299,7 @@ void model2_video::geo_parse_nn_s(geo_state *geo, u32 *input, u32 count)
 			else
 			{
 				/* skip the next 3 points */
-				input += 3;
+				input = GEO_SKIP(input, 3);
 
 				/* for triangles, the rope of P1(n) is achieved by P0(n-1) (linktype 3) */
 				p3.x = p2.x; p3.y = p2.y; p3.pz = p2.pz;
@@ -2221,12 +2363,15 @@ u32 *model2_video::geo_nop(geo_state *geo, u32 opcode, u32 *input)
 u32 *model2_video::geo_object_data(geo_state *geo, u32 opcode, u32 *input)
 {
 	raster_state *raster = geo->raster;
-	u32  tpa = *input++;     /* Texture Point Address */
-	u32  tha = *input++;     /* Texture Header Address */
-	u32  oba = *input++;     /* Object Address */
-	u32  obc = *input++;     /* Object Count */
+	u32  tpa = GEO_NEXT(input);     /* Texture Point Address */
+	u32  tha = GEO_NEXT(input);     /* Texture Header Address */
+	u32  oba = GEO_NEXT(input);     /* Object Address */
+	u32  obc = GEO_NEXT(input);     /* Object Count */
 
 	u32 *obp;                /* Object Pointer */
+
+	// (a random player's select portrait, its cursor on its way: random_fighters::select_cover)
+	if ((m_hide_portrait[0] && geo->matrix[9] < 0) || (m_hide_portrait[1] && geo->matrix[9] > 0)) return input;
 
 	/* push the initial set of data to the 3d rasterizer */
 	model2_3d_push(raster, opcode >> 23);
@@ -2255,6 +2400,11 @@ u32 *model2_video::geo_object_data(geo_state *geo, u32 opcode, u32 *input)
 	if (obc == 0)
 		obc = 0xfffff;
 
+	// (Cheats' random fighters' round-1 build: this object's, if it's a fighter's being built)
+	m_build_obj.side = -1;
+	raster->hue = -1;
+	if (!m_build_parts.empty()) build_object(oba, geo->matrix, raster);
+
 	// smooth motion: the object kept with its matrix, or drawn again with the blended one
 	float kept[12];
 	bool swapped = false;
@@ -2267,7 +2417,31 @@ u32 *model2_video::geo_object_data(geo_state *geo, u32 opcode, u32 *input)
 			swapped = true;
 		}
 	}
+	// the free camera (only in a list set up again for a picture, and only the full-screen window's objects): the
+	// object's matrix (blended) put through F, the light turned with it, and the near plane
+	poly_vertex light_kept = geo->light;
+	const bool fc = m_fc_apply && m_replay && raster->viewport[2] - raster->viewport[0] >= 495 && std::abs(raster->viewport[3] - raster->viewport[1]) >= 383;
+	if (fc) {
+		if (!swapped) memcpy(kept, geo->matrix, sizeof kept);
+		swapped = true;
+		const double *F = m_fc_F;
+		const float *m = kept;
+		float o[12];
+		if (m_replay_obj - 1 < m_blend_ok.size() && m_blend_ok[m_replay_obj - 1]) m = m_blend[m_replay_obj - 1].data();
+		for (int c = 0; c < 3; c++)
+			for (int r = 0; r < 3; r++) o[c * 3 + r] = float(F[r] * m[c * 3] + F[3 + r] * m[c * 3 + 1] + F[6 + r] * m[c * 3 + 2]);
+		for (int r = 0; r < 3; r++) o[9 + r] = float(F[r] * m[9] + F[3 + r] * m[10] + F[6 + r] * m[11] + F[9 + r]);
+		memcpy(geo->matrix, o, sizeof o);
+		const float lx = light_kept.x, ly = light_kept.y, lz = light_kept.pz;
+		geo->light.x = float(F[0] * lx + F[3] * ly + F[6] * lz);
+		geo->light.y = float(F[1] * lx + F[4] * ly + F[7] * lz);
+		geo->light.pz = float(F[2] * lx + F[5] * ly + F[8] * lz);
+		raster->fc_near = m_fc_near;
+	}
 
+	// (the object's words read up to the end of the memory it's in, never past it)
+	u32 *const end_was = m_geo_end;
+	m_geo_end = oba & 0x01000000 ? geo->polygon_ram1 + 0x8000 : oba & 0x00800000 ? geo->polygon_rom + geo->polygon_rom_mask + 1 : geo->polygon_ram0 + 0x8000;
 	switch (geo->mode & 3)
 	{
 		/* Normals present, No Specular */
@@ -2282,7 +2456,13 @@ u32 *model2_video::geo_object_data(geo_state *geo, u32 opcode, u32 *input)
 		/* No Normals present, Specular */
 		case 3: geo_parse_nn_s(geo, obp, obc); break;
 	}
+	m_geo_end = end_was;
 	if (swapped) memcpy(geo->matrix, kept, sizeof kept);
+	if (fc) { geo->light = light_kept; raster->fc_near = 0; }
+	m_build_obj.side = -1;
+	raster->build_tint = 0;
+	raster->hue = -1;
+	raster->hue = -1;
 
 	/* move by 4 parameters */
 	return input;
@@ -2292,8 +2472,8 @@ u32 *model2_video::geo_object_data(geo_state *geo, u32 opcode, u32 *input)
 u32 *model2_video::geo_direct_data(geo_state *geo, u32 opcode, u32 *input)
 {
 	raster_state *raster = geo->raster;
-	u32  tpa = *input++;     /* Texture Point Address */
-	u32  tha = *input++;     /* Texture Header Address */
+	u32  tpa = GEO_NEXT(input);     /* Texture Point Address */
+	u32  tha = GEO_NEXT(input);     /* Texture Header Address */
 
 	/* push the initial set of data to the 3d rasterizer */
 	model2_3d_push(raster, (opcode >> 23) - 1);
@@ -2301,38 +2481,38 @@ u32 *model2_video::geo_direct_data(geo_state *geo, u32 opcode, u32 *input)
 	model2_3d_push(raster, tha);
 
 	/* push the initial points */
-	model2_3d_push(raster, (*input++) >> 8); /* x */
-	model2_3d_push(raster, (*input++) >> 8); /* y */
-	model2_3d_push(raster, (*input++) >> 8); /* z */
+	model2_3d_push(raster, (GEO_NEXT(input)) >> 8); /* x */
+	model2_3d_push(raster, (GEO_NEXT(input)) >> 8); /* y */
+	model2_3d_push(raster, (GEO_NEXT(input)) >> 8); /* z */
 
-	model2_3d_push(raster, (*input++) >> 8); /* x */
-	model2_3d_push(raster, (*input++) >> 8); /* y */
-	model2_3d_push(raster, (*input++) >> 8); /* z */
+	model2_3d_push(raster, (GEO_NEXT(input)) >> 8); /* x */
+	model2_3d_push(raster, (GEO_NEXT(input)) >> 8); /* y */
+	model2_3d_push(raster, (GEO_NEXT(input)) >> 8); /* z */
 
 	/* read in the attributes */
 	u32  attr;
-	while (((attr = *input++) & 3) != 0)
+	while (((attr = GEO_NEXT(input)) & 3) != 0)
 	{
 		/* push attributes */
 		model2_3d_push(raster, attr & 0x00ffffff);
 
 		/* push luma */
-		model2_3d_push(raster, (*input++) >> 8);
+		model2_3d_push(raster, (GEO_NEXT(input)) >> 8);
 
 		/* push distance */
-		model2_3d_push(raster, (*input++) >> 8);
+		model2_3d_push(raster, (GEO_NEXT(input)) >> 8);
 
 		/* push the next point */
-		model2_3d_push(raster, (*input++) >> 8); /* x */
-		model2_3d_push(raster, (*input++) >> 8); /* y */
-		model2_3d_push(raster, (*input++) >> 8); /* z */
+		model2_3d_push(raster, (GEO_NEXT(input)) >> 8); /* x */
+		model2_3d_push(raster, (GEO_NEXT(input)) >> 8); /* y */
+		model2_3d_push(raster, (GEO_NEXT(input)) >> 8); /* z */
 
 		/* if it's a quad, output another point */
 		if (attr & 1)
 		{
-			model2_3d_push(raster, (*input++) >> 8); /* x */
-			model2_3d_push(raster, (*input++) >> 8); /* y */
-			model2_3d_push(raster, (*input++) >> 8); /* z */
+			model2_3d_push(raster, (GEO_NEXT(input)) >> 8); /* x */
+			model2_3d_push(raster, (GEO_NEXT(input)) >> 8); /* y */
+			model2_3d_push(raster, (GEO_NEXT(input)) >> 8); /* z */
 		}
 	}
 
@@ -2365,7 +2545,7 @@ u32 *model2_video::geo_window_data(geo_state *geo, u32 opcode, u32 *input)
 	for (u32 i = 0; i < 6; i++)
 	{
 		/* read in the coordinate */
-		u32 y = *input++;
+		u32 y = GEO_NEXT(input);
 
 		/* convert to the 3d rasterizer format (00XXXYYY) */
 		u32 x = (y & 0x0fff0000) >> 4 ;
@@ -2387,17 +2567,17 @@ u32 *model2_video::geo_texture_data(geo_state *geo, u32 opcode, u32 *input)
 	model2_3d_push(raster, opcode >> 23);
 
 	/* push the starting address/dsp id */
-	model2_3d_push(raster, *input++);
+	model2_3d_push(raster, GEO_NEXT(input));
 
 	/* get the count */
-	u32 count = *input++;
+	u32 count = GEO_NEXT(input);
 
 	/* push the count */
 	model2_3d_push(raster, count);
 
 	/* loop and send the data */
-	for (u32 i = 0; i < count; i++)
-		model2_3d_push(raster, *input++);
+	for (u32 i = 0; i < count && input < m_geo_end; i++)
+		model2_3d_push(raster, GEO_NEXT(input));
 
 	return input;
 }
@@ -2411,26 +2591,27 @@ u32 *model2_video::geo_polygon_data(geo_state *geo, u32 opcode, u32 *input)
 	(void)opcode;
 
 	/* read in the address */
-	address = *input++;
+	address = GEO_NEXT(input);
 
 	/* prepare the pointer */
 	if (address & 0x01000000)
 	{
 		/* Fast polygon RAM */
-		p = &geo->polygon_ram1[address & 0x7fff];
+		p = geo->polygon_ram1;
 	}
 	else
 	{
 		/* Slow Polygon RAM */
-		p = &geo->polygon_ram0[address & 0x7fff];
+		p = geo->polygon_ram0;
 	}
 
 	/* read the count */
-	count = *input++;
+	count = GEO_NEXT(input);
 
-	/* move the data */
-	for (i = 0; i < count; i++)
-		*p++ = *input++;
+	/* move the data (the address kept to the RAM's 32K words: a count past its end, a display list from a snapshot's
+	   RAM, wrote past it) */
+	for (i = 0; i < count && input < m_geo_end; i++)
+		p[(address + i) & 0x7fff] = GEO_NEXT(input);
 
 	return input;
 }
@@ -2443,15 +2624,15 @@ u32 *model2_video::geo_texture_parameters(geo_state *geo, u32 opcode, u32 *input
 	(void)opcode;
 
 	/* read in the index */
-	index = (*input++) >> 2;
+	index = ((GEO_NEXT(input)) >> 2) & 0x1f;   // (the table's 32: the next ones' wrap as these do)
 
 	/* read in the conut */
-	count = *input++;
+	count = GEO_NEXT(input);
 
-	for (i = 0; i < count; i++)
+	for (i = 0; i < count && input < m_geo_end; i++)
 	{
 		/* read in the texture parameters */
-		param = *input++;
+		param = GEO_NEXT(input);
 
 		geo->texture_parameters[index].diffuse = float(param & 0xff);
 		geo->texture_parameters[index].ambient = float((param >> 8) & 0xff);
@@ -2459,7 +2640,7 @@ u32 *model2_video::geo_texture_parameters(geo_state *geo, u32 opcode, u32 *input
 		geo->texture_parameters[index].specular_scale = float((param >> 16) & 0xff);
 
 		/* read in the distance coefficient */
-		geo->coef_table[index] = u2f(*input++);
+		geo->coef_table[index] = u2f(GEO_NEXT(input));
 
 		index = (index + 1) & 0x1f;
 	}
@@ -2473,7 +2654,7 @@ u32 *model2_video::geo_mode(geo_state *geo, u32 opcode, u32 *input)
 	(void)opcode;
 
 	/* read in the mode */
-	geo->mode = *input++;
+	geo->mode = GEO_NEXT(input);
 
 	return input;
 }
@@ -2487,7 +2668,7 @@ u32 *model2_video::geo_zsort_mode(geo_state *geo, u32 opcode, u32 *input)
 	model2_3d_push(raster, opcode >> 23);
 
 	/* push the mode */
-	model2_3d_push(raster, (*input++) >> 8);
+	model2_3d_push(raster, (GEO_NEXT(input)) >> 8);
 
 	return input;
 }
@@ -2498,10 +2679,10 @@ u32 *model2_video::geo_focal_distance(geo_state *geo, u32 opcode, u32 *input)
 	(void)opcode;
 
 	/* read the x focus value */
-	geo->focus.x = u2f(*input++);
+	geo->focus.x = u2f(GEO_NEXT(input));
 
 	/* read the y focus value */
-	geo->focus.y = u2f(*input++);
+	geo->focus.y = u2f(GEO_NEXT(input));
 
 	if (m_rec) smooth_note_focal(geo->focus.x, geo->focus.y);
 	else if (m_replay && m_replay_focal < m_focal_blend.size()) {
@@ -2519,13 +2700,13 @@ u32 *model2_video::geo_light_source(geo_state *geo, u32 opcode, u32 *input)
 	(void)opcode;
 
 	/* read the x light value */
-	geo->light.x = u2f(*input++);
+	geo->light.x = u2f(GEO_NEXT(input));
 
 	/* read the y light value */
-	geo->light.y = u2f(*input++);
+	geo->light.y = u2f(GEO_NEXT(input));
 
 	/* read the z light value */
-	geo->light.pz = u2f(*input++);
+	geo->light.pz = u2f(GEO_NEXT(input));
 
 	if (m_rec) smooth_note_light(geo->light.x, geo->light.y, geo->light.pz);
 	else if (m_replay && m_replay_light < m_light_blend.size()) {
@@ -2547,7 +2728,7 @@ u32 *model2_video::geo_matrix_write(geo_state *geo, u32 opcode, u32 *input)
 
 	/* read in the transformation matrix */
 	for (i = 0; i < 12; i++)
-		geo->matrix[i] = u2f(*input++);
+		geo->matrix[i] = u2f(GEO_NEXT(input));
 
 	return input;
 }
@@ -2561,7 +2742,7 @@ u32 *model2_video::geo_translate_write(geo_state *geo, u32 opcode, u32 *input)
 
 	/* read in the translation vector */
 	for (i = 0; i < 3; i++)
-		geo->matrix[i+9] = u2f(*input++);
+		geo->matrix[i+9] = u2f(GEO_NEXT(input));
 
 	return input;
 }
@@ -2587,16 +2768,16 @@ u32 *model2_video::geo_data_mem_push(geo_state *geo, u32 opcode, u32 *input)
 	(void)opcode;
 
 	/* read in the address */
-	address = *input++;
+	address = GEO_NEXT(input);
 
 	/* read in the count */
-	count = *input++;
+	count = GEO_NEXT(input);
 
 	logerror("SEGA GEO: Executing unsupported geo_data_mem_push (address = %08x, count = %08x)\n", address, count);
 
 	(void)i;
 /*
-    for (i = 0; i < count; i++)
+    for (i = 0; i < count && input < m_geo_end; i++)
         model2_3d_push(0);
 */
 
@@ -2615,7 +2796,7 @@ u32 *model2_video::geo_test(geo_state *geo, u32 opcode, u32 *input)
 
 	for (i = 0; i < 32; i++)
 	{
-		if (*input++ != data)
+		if (GEO_NEXT(input) != data)
 		{
 			/* TODO: Set Red LED on */
 			logerror("SEGA GEO: FIFO Test failed\n");
@@ -2625,28 +2806,28 @@ u32 *model2_video::geo_test(geo_state *geo, u32 opcode, u32 *input)
 	}
 
 	/* get the number of checksums we have to run */
-	blocks = *input++;
+	blocks = GEO_NEXT(input);
 
-	for (i = 0; i < blocks; i++)
+	for (i = 0; i < blocks && input < m_geo_end; i++)
 	{
 		u32  sum_even, sum_odd, j;
 
 		/* read in the address */
-		address = (*input++) & 0x7fffff;
+		address = (GEO_NEXT(input)) & 0x7fffff;
 
 		/* read in the count */
-		count = *input++;
+		count = GEO_NEXT(input);
 
 		/* read in the checksum */
-		checksum = *input++;
+		checksum = GEO_NEXT(input);
 
 		/* reset the checksum counters */
 		sum_even = 0;
 		sum_odd = 0;
 
-		for (j = 0; j < count; j++)
+		for (j = 0; j < count && j <= geo->polygon_rom_mask; j++)   // (the ROM's words: no more, and none past its end)
 		{
-			data = geo->polygon_rom[address++];
+			data = geo->polygon_rom[(address++) & geo->polygon_rom_mask];
 
 			address &= geo->polygon_rom_mask;
 
@@ -2694,8 +2875,8 @@ u32 *model2_video::geo_dummy(geo_state *geo, u32 opcode, u32 *input)
 	(void)opcode;
 
 	/* do the dummy read cycle */
-//  data = *input++;
-	input++;
+//  data = GEO_NEXT(input);
+	input = GEO_SKIP(input, 1);
 
 	return input;
 }
@@ -2710,18 +2891,18 @@ u32 *model2_video::geo_log_data(geo_state *geo, u32 opcode, u32 *input)
 	model2_3d_push(raster, opcode >> 23);
 
 	/* push the starting address/dsp id */
-	model2_3d_push(raster, *input++);
+	model2_3d_push(raster, GEO_NEXT(input));
 
 	/* get the count */
-	count = *input++;
+	count = GEO_NEXT(input);
 
 	/* push the count */
 	model2_3d_push(raster, count << 2);
 
 	/* loop and send the data */
-	for (i = 0; i < count; i++)
+	for (i = 0; i < count && input < m_geo_end; i++)
 	{
-		u32  data = *input++;
+		u32  data = GEO_NEXT(input);
 
 		model2_3d_push(raster, data & 0xff);
 		model2_3d_push(raster, (data >> 8) & 0xff);
@@ -2738,7 +2919,7 @@ u32 *model2_video::geo_lod(geo_state *geo, u32 opcode, u32 *input)
 	(void)opcode;
 
 	/* read in the LOD */
-	geo->lod = u2f(*input++);
+	geo->lod = u2f(GEO_NEXT(input));
 
 	return input;
 }
@@ -2760,24 +2941,24 @@ u32 *model2_video::geo_code_upload(geo_state *geo, u32 opcode, u32 *input)
 	(void)opcode;
 
 	/* read in the flags */
-//  flags = *input++;
-	input++;
+//  flags = GEO_NEXT(input);
+	input = GEO_SKIP(input, 1);
 
 	/* read in the count */
-	count = *input++;
+	count = GEO_NEXT(input);
 
-	for (i = 0; i < count; i++)
+	for (i = 0; i < count && input < m_geo_end; i++)
 	{
 		[[maybe_unused]] u64  code;
 
 		/* read the top part of the opcode */
-		code = *input++;
+		code = GEO_NEXT(input);
 
 		code <<= 32;
 
 		/* the bottom part comes in two pieces */
-		code |= *input++;
-		code |= (*input++) << 16;
+		code |= GEO_NEXT(input);
+		code |= (GEO_NEXT(input)) << 16;
 	}
 
 	/*
@@ -2809,8 +2990,8 @@ u32 *model2_video::geo_code_jump(geo_state *geo, u32 opcode, u32 *input)
 
 	(void)opcode;
 
-//  address = *input++ & 0x3ff;
-	input++;
+//  address = GEO_NEXT(input) & 0x3ff;
+	input = GEO_SKIP(input, 1);
 
 /*
     code_jump(address)
@@ -2862,6 +3043,7 @@ u32 *model2_video::geo_process_command(geo_state *geo, u32 opcode, u32 *input, b
 void model2_video::geo_parse()
 {
 	if (m_smooth) smooth_record_start();
+	m_build_frame = m_geo_frame;
 	geo_run(m_bufferram, m_geo_read_start_address, m_geo.get(), m_raster.get());
 	m_render_done = false;
 	m_parsed_frame = m_geo_frame;
@@ -2873,12 +3055,16 @@ void model2_video::geo_run(u32 *buffer, u32 start, geo_state *geo, raster_state 
 {
 	u32  address = (start & 0x1ffff)/4;
 	u32 *input = &buffer[address];
+	m_geo_end = buffer + 0x20000/4;   // (the commands' words read up to the buffer's end, never past it: GEO_NEXT)
 	u32  opcode;
 	u32  op_count = 0;
 	bool end_code = false;
 
 	// reset raster frame variables
 	render_frame_start(raster);
+	m_build_run = -1;
+	m_build_obj.side = -1;
+	raster->build_tint = 0;
 
 	while (end_code == false && (input - buffer) < 0x20000/4 && op_count++ < 0x8000)
 	{
@@ -2906,6 +3092,96 @@ void model2_video::geo_run(u32 *buffer, u32 start, geo_state *geo, raster_state 
 /***********************************************************************************************/
 
 /***********************************************************************************************/
+
+// Cheats' random fighters' round-1 build (m_build_parts): the object about to be parsed, by its polygons' address. A
+// model only one side's fighter has is that side's (and the game's run of that fighter's models goes on); one both
+// have, the run's side's, unless it's more than twice as far from that side's last model as from the other's (the
+// first of the next fighter's run). A side's model, being built: its group, polygons and frames into the build
+static inline float dist2(const float *a, const float *b) { float s = 0; for (int i = 0; i < 3; i++) s += (a[i] - b[i]) * (a[i] - b[i]); return s; }
+
+void model2_video::build_object(u32 oba, const float *matrix, raster_state *raster)
+{
+	const auto it = m_build_parts.find(oba);
+	const float *t = &matrix[9];
+	if (it == m_build_parts.end()) {
+		// (in a fighter's run, where its last model is: what the game makes as it goes in polygon RAM (a belt and its
+		// ends), a head's extras (Kage's hood), with the model it's drawn after)
+		const int run = m_build_run;
+		if (run >= 0 && dist2(t, m_build_at[run]) < 0.25f) {
+			if (m_build_group[run] == 8 && m_hair_hue[run] >= 0) raster->hue = m_hair_hue[run];   // (a head's extras: its hair's)
+			const int64_t e = int64_t(m_build_frame) - m_build_start[run];
+			if (m_build_start[run] >= 0 && e <= BUILD_FRAMES) m_build_obj = { run, m_build_group[run], 1, e };
+			return;
+		}
+		m_build_run = -1;
+		return;
+	}
+	const build_part &bp = it->second;
+	int side;
+	if (m_portraits && bp.sides == 3) side = t[0] > 0 ? 1 : 0;   // (the select's portraits: player 1's the left)
+	else if (bp.sides == 1 || bp.sides == 2) {
+		side = bp.sides == 1 ? 0 : 1;
+		m_build_run = side;
+		memcpy(m_build_at[side], t, sizeof m_build_at[side]);
+		m_build_seen[side] = m_build_frame;
+	} else {
+		// (each side's last place: this frame's, or one a few frames before (a run that starts with a shared model))
+		side = m_build_run;
+		auto known = [&](int k) { return m_build_seen[k] + 8 >= m_build_frame && m_build_seen[k] <= m_build_frame + 8; };
+		if (known(0) && known(1)) {
+			if (side < 0) side = dist2(t, m_build_at[0]) <= dist2(t, m_build_at[1]) ? 0 : 1;
+			else if (dist2(t, m_build_at[side]) > 4 * dist2(t, m_build_at[side ^ 1])) side ^= 1;
+		}
+		if (side < 0) side = known(1) && !known(0) ? 1 : 0;
+	}
+	if (!(bp.sides >> side & 1)) return;
+	m_build_group[side] = bp.group[side];
+	if (bp.group[side] == 8 && m_hair_hue[side] >= 0) raster->hue = m_hair_hue[side];
+	if (m_build_start[side] < 0) return;
+	const int64_t e = int64_t(m_build_frame) - m_build_start[side];
+	if (e > BUILD_FRAMES) return;   // (before its start: none on yet)
+	m_build_obj = { side, bp.group[side], std::max<int>(bp.polys, 1), e };
+}
+
+// A random fighter's hair (VF1 Recomp's): a palette colour (5 bits each: r, g, b) of its head's colours the cast share (luma
+// table 0: hair, bands, hoods; its face's details and skin are its own colours, not these) in its hair's hue, unless it's
+// skin (Wolf's orange hair kept, as VF1's); greys and black (Akira's hair and band) given the hue, a dark one lightened
+u32 model2_video::hair_colour(u16 pal, int hue)
+{
+	const float fr = (pal & 31) / 31.f, fg = (pal >> 5 & 31) / 31.f, fb = (pal >> 10 & 31) / 31.f;
+	const float mx = std::max({ fr, fg, fb }), mn = std::min({ fr, fg, fb }), dl = mx - mn;
+	float hh = 0, ss = mx > 0 ? dl / mx : 0, vv = mx;
+	if (dl > 0) { hh = mx == fr ? (fg - fb) / dl : mx == fg ? 2 + (fb - fr) / dl : 4 + (fr - fg) / dl; hh /= 6; if (hh < 0) hh += 1; }
+	const bool skin = hh > 0.015f && hh < 0.13f && ss > 0.15f && ss < 0.75f && vv > 0.45f;
+	if (skin) return 0;
+	const bool no_lift = hue >= 1000;   // (Kage's head: his mask black, not lifted)
+	hh = float(hue % 1000) / 1000.f;
+	ss = std::max(ss, 0.6f);
+	// (dark: the colour its brightest, and the texels' light raised (luma over 255), so its hue shows as a dark colour)
+	const u32 lift = vv < 0.5f && !no_lift ? u32(std::lround(16 * std::clamp(0.55f / std::max(vv, 0.12f), 1.f, 2.f))) : 0;
+	if (lift) vv = 0.9f;
+	const float c = vv * ss, x = c * (1 - std::fabs(std::fmod(hh * 6, 2.f) - 1)), m = vv - c;
+	float rr = 0, gg = 0, bb = 0;
+	const int sx = int(hh * 6) % 6;
+	if (sx == 0) rr = c, gg = x; else if (sx == 1) rr = x, gg = c; else if (sx == 2) gg = c, bb = x; else if (sx == 3) gg = x, bb = c; else if (sx == 4) rr = x, bb = c; else rr = c, bb = x;
+	auto q = [](float v) { return u16(std::clamp(int(std::lround(v * 31)), 0, 31)); };
+	return u32(0x8000 | q(rr + m) | q(gg + m) << 5 | q(bb + m) << 10) | lift << 16;
+}
+
+// A polygon of the object being built (its place along the model's strip, i): 1 not on yet, 2 landing (white), 3 on
+// but grey, 0 as ever
+u8 model2_video::build_tint(u32 i) const
+{
+	const build_obj &b = m_build_obj;
+	auto front = [&](int64_t e, int start, int span) { return e < start ? 0 : int(std::min<int64_t>((e - start) * b.polys / span + 1, b.polys)); };
+	const int appear = b.group * BUILD_STEP, colour = BUILD_COLOUR + b.group * BUILD_COLOUR_STEP;
+	const int n = std::min(int(i), b.polys - 1);   // (one past the count given: with the last)
+	if (n >= front(b.e, appear, BUILD_SPAN)) return 1;
+	if (n >= front(b.e - BUILD_FLASH, appear, BUILD_SPAN)) return 2;
+	if (n >= front(b.e, colour, BUILD_COLOUR_SPAN)) return 3;
+	if (n >= front(b.e - BUILD_FLASH, colour, BUILD_COLOUR_SPAN)) return 2;
+	return 0;
+}
 
 // model2rd.ipp: the scanline renderers
 
@@ -2950,7 +3226,7 @@ void model2_renderer::draw_scanline_solid(int32_t scanline, const extent_t& exte
 
 	luma = object.luma >> 2;
 
-	color = state->m_palram[(color + 0x1000)] & 0xffff;
+	color = object.pal ? object.pal & 0x7fff : state->m_palram[(color + 0x1000)] & 0xffff;
 
 	colortable_r += ((color >>  0) & 0x1f) << 8;
 	colortable_g += ((color >>  5) & 0x1f) << 8;
@@ -2968,6 +3244,7 @@ void model2_renderer::draw_scanline_solid(int32_t scanline, const extent_t& exte
 
 	// build the final color
 	color = rgb_t(tr, tg, tb);
+	if (object.build_rgb) color = object.build_rgb;   // (the random fighters' build: its own)
 
 	int x = extent.startx;
 	int dx = checker ? 2 : 1;
@@ -3008,8 +3285,8 @@ u32 model2_renderer::fetch_bilinear_texel(const m2_poly_extra_data& object, s32 
 		tex_x = object.utexx;
 		tex_y = object.utexy;
 		sheet = object.texsheet[1];
-		u <<= 1 << object.utexminlod;
-		v <<= 1 << object.utexminlod;
+		u = s32(u32(u) << (1 << object.utexminlod));
+		v = s32(u32(v) << (1 << object.utexminlod));
 	}
 	else
 	{
@@ -3029,9 +3306,10 @@ u32 model2_renderer::fetch_bilinear_texel(const m2_poly_extra_data& object, s32 
 	if (tex_mirr_y && (v & (tex_height << 8)))
 		v = ~v;
 
-	// subtract 1/2 texel
-	u -= 0x80;
-	v -= 0x80;
+	// subtract 1/2 texel (as unsigned: a coordinate at the int's end (a display list from a snapshot's RAM) wraps, as it
+	// always did on the machines this runs on, rather than overflowing)
+	u = s32(u32(u) - 0x80u);
+	v = s32(u32(v) - 0x80u);
 
 	// extract the fractions to use as blending factors
 	u32 ufrac = u & 0xff;
@@ -3166,7 +3444,7 @@ void model2_renderer::draw_scanline_tex(int32_t scanline, const extent_t &extent
 	// calculate maximum mipmap level from texture dimensions; we go down to 2x2
 	s32 max_level = 30 - std::countl_zero(std::min(object.texwidth, object.texheight));
 
-	colorbase = state->m_palram[(colorbase + 0x1000)] & 0x7fff;
+	colorbase = object.pal ? object.pal & 0x7fff : state->m_palram[(colorbase + 0x1000)] & 0x7fff;
 
 	colortable_r += ((colorbase >>  0) & 0x1f) << 8;
 	colortable_g += ((colorbase >>  5) & 0x1f) << 8;
@@ -3233,10 +3511,11 @@ void model2_renderer::draw_scanline_tex(int32_t scanline, const extent_t &extent
 		}
 
 		// filtered texel has 8 bits of precision but translator map has 128 (7-bit) entries; need to shift right by 1
-		u8 luma = u32(lumaram[lumabase + (t >> 1)]) * object.luma / 256;
+		// (object.luma above 255: a random fighter's dark hair lifted, hair_colour; the same values below it)
+		u32 luma = u32(lumaram[lumabase + (t >> 1)]) * object.luma / 256;
 
 		// Virtua Striker sets up a luma of 0x40 for national flags on bleachers, fix here.
-		luma = std::min(luma, u8(0x3f));
+		luma = std::min(luma, u32(0x3f));
 
 		// we have the 6 bits of luma information along with 5 bits per color component
 		// now build and index into the master color lookup table and extract the raw RGB values

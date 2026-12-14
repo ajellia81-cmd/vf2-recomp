@@ -20,7 +20,7 @@ def files(kind):
     return result
 sources = files('PBXSourcesBuildPhase')
 for required in ['main.cpp', 'i960_native_stub.cpp', 'gen_none.cpp', 'd3d11_map.cpp',
-                 'VF2Platform.mm', 'VF2ROMImport.mm', 'VF2InputBridge.mm', 'gpu3d_metal.mm']:
+                 'i18n.cpp', 'text.cpp', 'random_fighter.cpp', 'hud_names.cpp', 'VF2Platform.mm', 'VF2ROMImport.mm', 'VF2InputBridge.mm', 'gpu3d_metal.mm']:
     assert sources.count(required) == 1, (required, sources.count(required))
 for forbidden in ['i960_native.cpp', 'sljitLir.c', 'gpu3d_sdlgpu.cpp', 'gpu3d.hlsl', 'CMakeLists.txt']:
     assert forbidden not in sources, forbidden

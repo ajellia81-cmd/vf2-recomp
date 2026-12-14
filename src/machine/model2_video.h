@@ -5,7 +5,9 @@
 // Galibert, ElSemi, Angelo Salese, Matthew Daniels), in a class of their own: model2_video holds
 // the members of model2_state the functions in model2_video.cpp use, under the same names.
 #pragma once
+#include <unordered_map>
 #include <array>
+#include <functional>
 #include "mame_lite.h"
 #include "poly.h"
 #include <memory>
@@ -53,7 +55,9 @@ struct m2_poly_extra_data
 	u32      utexx;
 	u32      utexy;
 	s32      texlod;
-	u8       luma;
+	u16      luma;   // (above 255 only for a random fighter's dark hair: hair_colour)
+	u32      build_rgb = 0;   // (Cheats' random fighters' build: drawn solid in this colour, model2_video::build_tint)
+	u16      pal = 0;         // (Cheats' random fighters' hair: 0x8000 | the palette colour it's drawn in, hair_colour)
 };
 
 class model2_renderer;
@@ -152,6 +156,23 @@ public:
 	void draw_deferred();
 	void model2_3d_zclip_w(u32 data);
 	u32 polygon_count_r();
+	uint64_t m_polygon_count_sum = 0xcbf29ce484222325ull;   // (a running hash of every count the game read: VF2_TEST_RAM_LOG)
+	uint64_t m_polygon_count_reads = 0;   // (polygon_count_r's: a save state leaves the count out, being the picture's)
+	// Save states (the board's): the registers the game writes and the 3D keeps (xhout, xvout, the z clip; the
+	// read start is m_geo_read_start_address). The rest (the geometrizer's matrices and polygons, the lists) is
+	// the picture's alone, and goes by the widescreen setting, so a state leaves it out.
+	void get_regs(int16_t &xoffset, int16_t &yoffset, u8 &zclip) const;
+	void set_regs(int16_t xoffset, int16_t yoffset, u8 zclip);
+	// A cold start's: the geometrizer and rasterizer as made, nothing kept from before (the board's power_on)
+	void power_on();
+	// A rollback's: what the geometrizer and rasterizer carry from one frame's list to the next (the matrices, lights,
+	// texture parameters, polygon RAMs, the rasterizer's registers, its texture header and log RAMs), which a save
+	// state leaves out (the picture's alone). keep_geo at a save, under its key; restore_geo at a load of that save: the
+	// frames run again set up from where they were, not from where the timeline taken back left them (a polygon set
+	// up from another frame's texture header: its texture, its transparency, its colours wrong until the game set it
+	// again). False: none kept under the key.
+	void keep_geo(uint64_t key);
+	bool restore_geo(uint64_t key);
 	// The 3D drawn at `scale` times the arcade's 496 x 384 (1: MAME's picture). Only where the
 	// polygons fall on the screen is scaled: each pixel's colour comes from the same texels, at
 	// its own u, v and z, by the same code. The last polygons drawn are drawn again at once.
@@ -176,6 +197,28 @@ public:
 	bool smooth() const { return m_smooth; }
 	void smooth_reset();   // (the board reset: the lists kept belong to the run before)
 	u64 m_geo_frame = 0;
+	// Cheats' random fighters' round-1 build (VF1 Recomp's): as a match's intro sweeps in, a random fighter's parts are
+	// built from the feet up, polygon by polygon along each model's strip, each a white flash as it lands, grey until
+	// all are on; then the colour sweeps up the same way, done as READY comes up. Drawing only (the game's state never
+	// changes), timed by the frame the list drawn is for. The board's (random_fighter.cpp) each match: each model of
+	// either side's fighter by its polygon ROM address: whose (bit 0 side 0's, bit 1 side 1's: both, a model a random
+	// fighter shares with the other side's fighter, whose by the run the game draws it in and the nearer of the two),
+	// its group (0 feet ... 8 head) and polygons; each side's build's first frame (-1 none)
+	struct build_part { u8 sides = 0, group[2] = { 0, 0 }; u16 polys = 0; };
+	std::unordered_map<u32, build_part> m_build_parts;
+	int64_t m_build_start[2] = { -1, -1 };
+	static constexpr int BUILD_STEP = 4, BUILD_SPAN = 12, BUILD_FLASH = 3, BUILD_COLOUR = 44, BUILD_COLOUR_STEP = 1, BUILD_COLOUR_SPAN = 6;
+	static constexpr int BUILD_FRAMES = BUILD_COLOUR + 8 * BUILD_COLOUR_STEP + BUILD_COLOUR_SPAN + BUILD_FLASH;   // (frames: the build's whole length)
+	bool building() const { return m_build_start[0] >= 0 || m_build_start[1] >= 0; }
+	// (Cheats' random fighters at a select that shows: a side's portrait not drawn while the random player's cursor
+	// walks to its fighter's head's slot, the cast's it passes not shown; player 1's the left (its objects' x below 0))
+	bool m_hide_portrait[2] = { false, false };
+	// (each side's random fighter's hair hue in 1/1000ths (-1 none: a cast fighter, Dural's head): its head's models' polygons
+	// that aren't skin, eyes or a mouth drawn in it, as VF1 Recomp's: hair, hoods, bands; m_build_parts' group 8 by side.
+	// At the select (m_portraits), a side's by where it's drawn: player 1's portrait the left)
+	int16_t m_hair_hue[2] = { -1, -1 };   // (1000 on: its dark colours not lifted, Kage's head)
+	bool m_portraits = false;
+	static u32 hair_colour(u16 pal, int hue);   // (the palette colour | its light's lift in 16ths << 16; 0 kept)
 	// The 3D `alpha` (0-1) of the way from the one shown a frame before `frame` to the one shown
 	// at `frame` (the delay as it is now), set up into a picture of its own: `map`, and the
 	// picture to draw_layer() before reading it. -1: none kept (draw the frame as it is).
@@ -203,6 +246,39 @@ public:
 	// before finds most objects jumped, or most can't be paired). Needs the lists kept.
 	bool newest_cut();
 	void picture_drawn(int picture);
+
+	// Free camera (the host's, model2_smooth.cpp): a camera flown around the 3D, for the picture alone. Only the
+	// lists set up again for a picture (replay_into) see it, never the geometrizer the game's frames go through
+	// (polygon_count_r, the game's own reading of it, unchanged): each object of the full-screen window has its matrix
+	// put through F, the free camera's view of the game's camera (and the light turned with it), and a near plane
+	// clips what comes too close. VF2 has no camera of its own to read, so the game's camera's move from frame to
+	// frame is worked out from what sat still in the world (pair_still: the stage's pieces, all moved by the one
+	// matrix): the free camera stays where it is in the world while the game's moves; where no such move is found
+	// (too few still pieces: a new scene) it rides along with the game's camera for that frame. Its place and turn
+	// (yaw about the world's up, from the still pieces' own up; pitch) are kept here.
+	void freecam_start();                  // on, at the game's camera of the 3D shown now
+	void freecam_stop() { m_fc_on = false; m_fc_last.reset(); }
+	bool freecam_on() const { return m_fc_on; }
+	void freecam_reset();                  // back to the game's camera (the 3D shown now)
+	// a move along the free camera's own directions (forward with its pitch, to the right) and the world's up, in
+	// world units, and a turn (degrees: yaw to the right, pitch up; the pitch kept within 89 degrees)
+	void freecam_fly(float fwd, float right, float up, float yaw, float pitch);
+	float freecam_unit() const { return m_fc_unit; }   // a stage's scale: about a ring's width, in world units
+	// the free camera's yaw and pitch (degrees) against the game's camera in the last picture set up (the sky's
+	// move); false if there was none
+	bool freecam_sky(double &yaw, double &pitch) const;
+	bool m_fc_scene = true;   // (the board's: a scene it's for, a stage's; else the game's own view)
+	// (tests: the free camera flown along a path, the host's free_cam_path.h: called as each picture is set up, with
+	// the camera, the game's camera then and the fighters' middle, in the anchor's view (the world the free camera
+	// stays put in: x right, y up, z ahead as the game's camera was when it came on); it sets the place and the look)
+	struct freecam_pilot_state {
+		double p[3] = {}, yaw = 0, pitch = 0;          // the free camera: its place, its look (radians: right of h0, up)
+		double u[3] = {}, h0[3] = {}, s0[3] = {};      // the world's up, and level ahead and to the right as it came on
+		double gp[3] = {}, gf[3] = {};                 // the game's camera now: its place and the way it looks
+		double mid[3] = {}; bool mid_ok = false;       // the fighters' middle in this picture's frame (m_fc_fighters')
+	};
+	std::function<void(freecam_pilot_state &)> m_fc_pilot;
+	std::vector<u32> m_fc_fighters[2];   // (each side's fighter's models, their polygon ROM addresses: the board's freecam_fighters)
 
 	u32 m_geo_read_start_address = 0;
 	u16 *m_fbvramA = nullptr, *m_fbvramB = nullptr;
@@ -245,6 +321,17 @@ private:
 	void draw_picture(int picture);   // a deferred one
 
 	void render_frame_start(raster_state *raster);
+	// the build (m_build_parts): the frame the list being set up is for; the object being parsed's (its side, -1 none:
+	// group, polygons, frames into its build); the game's run of a fighter's models (the side of the last model only one
+	// side's fighter has) and each side's last such model's place
+	u64 m_build_frame = 0;
+	struct build_obj { int side = -1, group = 0, polys = 1; int64_t e = 0; } m_build_obj;
+	int m_build_run = -1;
+	float m_build_at[2][3] = {};
+	u64 m_build_seen[2] = { 0, 0 };   // (the frame each side's place was seen in)
+	int m_build_group[2] = { 3, 3 };   // (each side's last model's group)
+	void build_object(u32 oba, const float *matrix, raster_state *raster);
+	u8 build_tint(u32 i) const;
 	// smooth motion
 	bool m_smooth = false;
 	std::vector<std::shared_ptr<smooth_rec>> m_recs;   // the last frames' lists, oldest first (a moment kept elsewhere keeps its own)
@@ -267,6 +354,9 @@ private:
 	bool m_gradual = false;                            // the delay set without a cut: smooth moments from the newest frame back
 	u64 m_smooth_floor = 0;                            // no blending from a frame before this one
 	u64 m_parsed_frame = 0, m_pic_frame[4] = {};       // the last list's frame; each picture's list's
+	struct geo_keep;
+	std::vector<std::unique_ptr<geo_keep>> m_geo_keeps;   // keep_geo's, the last few saves'
+	size_t m_geo_keep_next = 0;
 	void smooth_record_start();
 	void smooth_record_end();
 	void smooth_pair(const smooth_rec &a, const smooth_rec &b);
@@ -275,6 +365,22 @@ private:
 	// the camera's move from a to b fitted to the paired objects' places (rigid, least squares): false if too few
 	bool fit_camera(const smooth_rec &a, const smooth_rec &b, double R[3][3], double T[3]) const;
 	void replay_into(const moment &mo, std::vector<drawn_poly> &drawn);
+	// the free camera's
+	bool m_fc_on = false, m_fc_apply = false;          // on; applied to the list being set up again
+	double m_fc_F[12] = {};                            // F for the list being set up again
+	double m_fc_pos[3] = {}, m_fc_yaw = 0, m_fc_pitch = 0;   // its place and turn, in the anchor frame's view
+	double m_fc_up[3] = { 0, 1, 0 }, m_fc_fwd0[3] = { 0, 0, 1 }, m_fc_right0[3] = { 1, 0, 0 };   // the world's up, level ahead and right there
+	double m_fc_K[12] = {};                            // the game's camera in the last list set up again (from the anchor's view)
+	bool m_fc_K_ok = false;
+	std::shared_ptr<smooth_rec> m_fc_last;             // the newest frame whose camera is worked out (kept: the next is worked out from it)
+	float m_fc_unit = 10;
+	float m_fc_near = 0.05f;                           // its near plane (world units)
+	double m_still_D[12] = {};                         // pair_still's camera move (the last pairing), m_still_n objects following it
+	int m_still_n = 0;
+	std::vector<char> m_still;                         // (and which objects sat still)
+	const double *freecam_cam(smooth_rec &r);          // the game's camera at r's frame, from the anchor's (filled in as needed)
+	void freecam_pose_from(const double *K);           // the free camera put at the game's camera K
+	void freecam_pose(double *P) const;                // its pose: its axes and place in the anchor's view
 	void smooth_note_object(u32 oba, const float *matrix);
 	void smooth_note_focal(float x, float y);
 	void smooth_note_light(float x, float y, float z);
@@ -318,6 +424,7 @@ private:
 	// raster functions
 	// main data input port
 	void model2_3d_push(raster_state *raster, u32 input);
+	u32 *m_geo_end = nullptr;   // (the end of the memory the geometrizer reads words from now: GEO_NEXT)
 	// polygon push path
 	template <unsigned NumVerts>
 	void model2_3d_process_polygon(raster_state *raster, u32 attr);
@@ -463,6 +570,8 @@ struct model2_video::polygon
 	int16_t         viewport[4] = { 0, 0, 0, 0 };
 	int16_t         center[2] = { 0, 0 };
 	u8              window = 0;
+	u8              build = 0;      // (the random fighters' build: 2 white, 3 grey, as build_tint)
+	int16_t         hue = -1;       // (a random fighter's head: its hair's hue in 1/1000ths, hair_colour; -1 as ever)
 };
 
 struct model2_video::quad_m2
@@ -521,6 +630,9 @@ struct model2_video::raster_state
 	u8              log_ram[0x8000];                // Log RAM pointer
 	u8              cur_window = 0;                 // Current window
 	plane           clip_plane[4][4];               // Polygon clipping planes
+	u8              build_tint = 0;                 // (the random fighters' build: the next polygon's, as build_tint)
+	int16_t         hue = -1;                       // (the object's polygons' hair hue: model2_video::m_hair_hue)
+	float           fc_near = 0;                    // (the free camera's near plane for the object being set up: 0 none)
 };
 
 /*******************************************
@@ -576,4 +688,6 @@ struct model2_video::smooth_rec
 	std::vector<object> objects;
 	std::vector<std::array<float, 3>> lights;
 	std::vector<std::array<float, 2>> focals;
+	double fc_cam[12];                                 // the free camera's: the game's camera from the anchor's view
+	bool fc_cam_set = false;
 };

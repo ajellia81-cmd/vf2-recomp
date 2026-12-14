@@ -3,6 +3,7 @@
 #include "ios_platform.h"
 #endif
 #include "menu.h"
+#include "menu_locale.h"
 #include <RmlUi/Core.h>
 #include "RmlUi_Platform_SDL.h"
 #include "RmlUi_Renderer_SDL.h"
@@ -20,6 +21,38 @@ std::string escape(const std::string &s)
 		else o += c;
 	}
 	return o;
+}
+
+struct fallback_font { const char *file, *family; int weight; bool italic; };
+const fallback_font FALLBACK_FONTS[] = {
+	{ "NotoSansKR-Medium.ttf", "Noto Sans KR", 500, false }, { "NotoSansKR-Bold.ttf", "Noto Sans KR", 700, false },
+	{ "NotoSansKR-IOSFallback.otf", "Noto Sans KR iOS Fallback", 400, false },
+	{ "NotoSansJP-Medium.ttf", "Noto Sans JP", 500, false }, { "NotoSansJP-Bold.ttf", "Noto Sans JP", 700, false },
+	{ "NotoSansSC-Medium.ttf", "Noto Sans SC", 500, false }, { "NotoSansSC-Bold.ttf", "Noto Sans SC", 700, false },
+	{ "NotoSansTC-Medium.ttf", "Noto Sans TC", 500, false }, { "NotoSansTC-Bold.ttf", "Noto Sans TC", 700, false },
+	{ "NotoSansCyr-Medium.ttf", "Noto Sans Cyr", 500, false }, { "NotoSansCyr-SemiBold.ttf", "Noto Sans Cyr", 600, false },
+	{ "NotoSansCyr-BoldItalic.ttf", "Noto Sans Cyr", 700, true },
+};
+// (the language on's own first: Chinese, Japanese and Korean share characters each draws its own way)
+Rml::StringList fallback_order(tr::lang l)
+{
+	switch (l) {
+	case tr::lang::ko: return { "Noto Sans KR", "Noto Sans KR iOS Fallback", "Noto Sans JP", "Noto Sans SC", "Noto Sans TC", "Noto Sans Cyr" };
+	case tr::lang::ja: return { "Noto Sans JP", "Noto Sans SC", "Noto Sans TC", "Noto Sans KR", "Noto Sans Cyr" };
+	case tr::lang::zh_hans: return { "Noto Sans SC", "Noto Sans TC", "Noto Sans JP", "Noto Sans KR", "Noto Sans Cyr" };
+	case tr::lang::zh_hant: return { "Noto Sans TC", "Noto Sans SC", "Noto Sans JP", "Noto Sans KR", "Noto Sans Cyr" };
+	default: return { "Noto Sans Cyr", "Noto Sans JP", "Noto Sans KR", "Noto Sans SC", "Noto Sans TC" };
+	}
+}
+
+// The menu's key hints (under the rows), in the language on: each key's name, then what it does
+std::string hint_rml()
+{
+	auto key = [](const std::string &k) { return "<span class=\"key\">" + escape(k) + "</span>"; };
+	return key(tr::KEYS_ARROWS) + " / " + key(tr::KEYS_DPAD) + " " + escape(tr::HINT_CHOOSE) +
+	       " &nbsp;&nbsp;" + key(tr::KEYS_LEFT_RIGHT) + " " + escape(tr::HINT_CHANGE) +
+	       " &nbsp;&nbsp;" + key("Enter") + " / " + key("A") + " " + escape(tr::HINT_SELECT) +
+	       " &nbsp;&nbsp;" + key("Esc") + " / " + key("B") + " " + escape(tr::HINT_BACK);
 }
 
 int first_selectable(const menu_page &p)
@@ -102,6 +135,9 @@ bool game_menu::init(SDL_Window *win, SDL_Renderer *ren, const std::string &asse
 	if (!Rml::Initialise()) return false;
 	for (const char *f : { "BarlowCondensed-Medium.ttf", "BarlowCondensed-SemiBold.ttf", "BarlowCondensed-BoldItalic.ttf" })
 		if (!Rml::LoadFontFace(assets + "/fonts/" + f)) return false;
+	for (const fallback_font &f : FALLBACK_FONTS)
+		if (!Rml::LoadFontFace(assets + "/fonts/" + f.file, f.family, f.italic ? Rml::Style::FontStyle::Italic : Rml::Style::FontStyle::Normal, Rml::Style::FontWeight(f.weight), true))
+			SDL_Log("menu: %s isn't there: its language's letters not drawn", f.file);
 	int w = 0, h = 0;
 	SDL_GetWindowSizeInPixels(win, &w, &h);
 	m->ctx = Rml::CreateContext("menu", Rml::Vector2i(w, h));
@@ -112,6 +148,7 @@ bool game_menu::init(SDL_Window *win, SDL_Renderer *ren, const std::string &asse
 	m->listener.menu = this;
 	m->doc->AddEventListener(Rml::EventId::Mouseover, &m->listener);
 	m->doc->AddEventListener(Rml::EventId::Click, &m->listener);
+	set_language();
 	return true;
 }
 
@@ -162,21 +199,35 @@ void game_menu::refresh()
 	if (m_open) build();
 }
 
+void game_menu::set_language()
+{
+	if (!m->ctx) return;
+	Rml::SetFallbackFontOrder(fallback_order(tr::current()));
+	for (Rml::ElementDocument *d : { m->doc, m->overlay })
+		if (d) d->SetClassNames(tr::css_class());
+	if (m->doc) {
+		if (auto *hint = m->doc->GetElementById("hint")) hint->SetInnerRML(hint_rml());
+		if (auto *title = m->doc->GetElementById("title")) title->SetInnerRML(escape(tr::get(tr::TITLE_PAUSED)));
+	}
+	Rml::ReleaseFontResources();
+	refresh();
+}
+
 void game_menu::build()
 {
 	const menu_page &p = m_stack.back();
 	std::string crumb;
-	for (size_t i = 1; i < m_stack.size(); i++) crumb += (i > 1 ? "  /  " : "") + m_stack[i].name;
+	for (size_t i = 1; i < m_stack.size(); i++) crumb += (i > 1 ? "  /  " : "") + menu_locale::translate(m_stack[i].name);
 	m->doc->GetElementById("crumb")->SetInnerRML(escape(crumb));
 	std::string rml;
 	for (size_t i = 0; i < p.items.size(); i++) {
 		const menu_item &it = p.items[i];
 		rml += "<div class=\"row" + std::string(it.info ? " info" : "") + (int(i) == m_sel ? " selected" : "") +
-			   "\" id=\"r" + std::to_string(i) + "\"><span class=\"label\">" + escape(it.label) + "</span>";
+			   "\" id=\"r" + std::to_string(i) + "\"><span class=\"label\">" + escape(menu_locale::translate(it.label)) + "</span>";
 		if (it.value) {
 			rml += "<span class=\"value\">";
 			if (it.change) rml += "<span class=\"arrow back\">&lt;&nbsp;&nbsp;</span>";
-			rml += escape(it.value());
+			rml += escape(menu_locale::translate(it.value()));
 			if (it.change) rml += "<span class=\"arrow\">&nbsp;&nbsp;&gt;</span>";
 			rml += "</span>";
 		}
@@ -215,7 +266,7 @@ void game_menu::show_help()
 	}
 	const menu_page &p = m_stack.back();
 	const std::string &h = m_sel < int(p.items.size()) && !p.items[m_sel].help.empty() ? p.items[m_sel].help : p.note;
-	m->doc->GetElementById("note")->SetInnerRML(escape(h));
+	m->doc->GetElementById("note")->SetInnerRML(escape(menu_locale::translate(h)));
 }
 
 void game_menu::select(int i)

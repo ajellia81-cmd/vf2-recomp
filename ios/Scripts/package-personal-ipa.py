@@ -20,6 +20,11 @@ assert info.get('CADisableMinimumFrameDurationOnPhone') is True
 assert info['CFBundleDisplayName'] == 'Virtua Fighter 2'
 assert info['CFBundleIcons']['CFBundlePrimaryIcon']['CFBundleIconName'] == 'AppIcon'
 assert (app / 'Assets.car').is_file()
+for name in ('NotoSansKR-Medium.ttf', 'NotoSansKR-Bold.ttf', 'NotoSansKR-IOSFallback.otf'):
+    packaged = app / 'assets' / 'fonts' / name
+    assert packaged.is_file(), f'Missing bundled Korean font: {name}'
+    assert packaged.read_bytes() == (root / 'assets' / 'fonts' / name).read_bytes()
+
 exe = app / info['CFBundleExecutable']
 assert subprocess.check_output(['xcrun', 'lipo', '-archs', str(exe)], text=True).strip() == 'arm64'
 symbols = subprocess.check_output(['xcrun', 'nm', str(exe)], text=True)
@@ -53,7 +58,9 @@ release_licenses = (root / 'tools/release/licenses.sh').read_text()
 include('MAME (BSD-3-Clause)', release_licenses.split("cat <<'BSD'\n", 1)[1].split('\nBSD\n', 1)[0])
 for title, name in [('RmlUi (MIT)', 'third_party/rmlui/LICENSE.txt'),
                     ('robin_hood and itlib (MIT)', 'third_party/rmlui/Include/RmlUi/Core/Containers/LICENSE.txt'),
-                    ('Barlow Condensed (SIL OFL 1.1)', 'assets/fonts/OFL.txt')]:
+                    ('Barlow Condensed (SIL OFL 1.1)', 'assets/fonts/OFL.txt'),
+                    ('Noto Sans (SIL OFL 1.1)', 'assets/fonts/OFL-NotoSans.txt'),
+                    ('Noto Sans CJK and Korean supplement (SIL OFL 1.1)', 'assets/fonts/OFL-NotoSansCJK.txt')]:
     include(title, (root / name).read_text())
 stb = (root / 'third_party/stb/stb_image.h').read_text()
 include('stb_image (MIT option)', stb.split('ALTERNATIVE A - MIT License', 1)[1].split('ALTERNATIVE B', 1)[0])

@@ -43,6 +43,7 @@ public:
 	void close();
 	void push(menu_page p);               // a sub-page
 	void pop();                           // back a page; closes at the top
+	void set_language();
 	void refresh();                       // redraw the values (changed from outside)
 	// Waits for a key or pad button: on_event sees each input event until it returns true. Esc
 	// cancels. The prompt shows under the items meanwhile.

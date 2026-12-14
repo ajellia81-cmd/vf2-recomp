@@ -217,10 +217,10 @@ void mb86233_device::alu_pre(u32 alu)
 		// cfxd
 		m_alu_stmask = F_ZRD|F_SGD|F_CPD|F_OVD|F_DVZD;
 		switch((m_m >> 1) & 3) {
-		case 0: m_alu_r1 = s32(roundf(u2f(m_d))); break;
-		case 1: m_alu_r1 = s32(ceilf(u2f(m_d))); break;
-		case 2: m_alu_r1 = s32(floorf(u2f(m_d))); break;
-		case 3: m_alu_r1 = s32(u2f(m_d)); break;
+		case 0: m_alu_r1 = f2s32(roundf(u2f(m_d))); break;   // (as x86-64 on every machine: mame_shim.h)
+		case 1: m_alu_r1 = f2s32(ceilf(u2f(m_d))); break;
+		case 2: m_alu_r1 = f2s32(floorf(u2f(m_d))); break;
+		case 3: m_alu_r1 = f2s32(u2f(m_d)); break;
 		}
 		stset_set_sz_int(m_alu_r1);
 		break;
@@ -261,7 +261,7 @@ void mb86233_device::alu_pre(u32 alu)
 	case 0x16: {
 		// lsrd
 		m_alu_stmask = F_ZRD|F_SGD|F_CPD|F_OVD|F_DVZD;
-		m_alu_r1 = m_d >> m_sft;
+		m_alu_r1 = m_d >> (m_sft & 31);   // (vf2-recomp: a count of 32 or more, from a program in a snapshot, as x86 and Arm shift: undefined in C++)
 		stset_set_sz_int(m_alu_r1);
 		break;
 	}
@@ -269,7 +269,7 @@ void mb86233_device::alu_pre(u32 alu)
 	case 0x17: {
 		// lsld
 		m_alu_stmask = F_ZRD|F_SGD|F_CPD|F_OVD|F_DVZD;
-		m_alu_r1 = m_d << m_sft;
+		m_alu_r1 = m_d << (m_sft & 31);
 		stset_set_sz_int(m_alu_r1);
 		break;
 	}
@@ -277,7 +277,7 @@ void mb86233_device::alu_pre(u32 alu)
 	case 0x18: {
 		// asrd
 		m_alu_stmask = F_ZRD|F_SGD|F_CPD|F_OVD|F_DVZD;
-		m_alu_r1 = s32(m_d) >> m_sft;
+		m_alu_r1 = s32(m_d) >> (m_sft & 31);
 		stset_set_sz_int(m_alu_r1);
 		break;
 	}
@@ -285,7 +285,7 @@ void mb86233_device::alu_pre(u32 alu)
 	case 0x19: {
 		// asld
 		m_alu_stmask = F_ZRD|F_SGD|F_CPD|F_OVD|F_DVZD;
-		m_alu_r1 = s32(m_d) << m_sft;
+		m_alu_r1 = u32(s32(m_d)) << (m_sft & 31);
 		stset_set_sz_int(m_alu_r1);
 		break;
 	}

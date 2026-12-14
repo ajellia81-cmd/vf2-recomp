@@ -153,6 +153,7 @@
 #include "screen_filter.h"
 #include "../gpu/gpu3d.h"
 #include "menu.h"
+#include "menu_locale.h"
 #include "controls.h"
 #if defined(VF2_IOS)
 #include "ios_input.h"
@@ -178,6 +179,8 @@
 #include <cerrno>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <thread>
 #include <mutex>
@@ -555,6 +558,7 @@ uint64_t fnv(const void *p, size_t n, uint64_t h = 1469598103934665603ull)
 // scale 0: none chosen yet (the one that fits the window).
 struct settings
 {
+	tr::choice language;
 	int scale = 0, aspect = 0, volume = 100, music = 50, effects = 100, aa = 1, filter = 0, ring = 0;
 	int pipelined_at = 0;
 	int ios_resolution = 0; // 0: 2868 x 1320; 1..MAX_SCALE: original integer render scales
@@ -568,12 +572,15 @@ struct settings
 	int vs_stage = 0;
 	bool haptics = true;
 	int haptic_strength = 75, haptic_players = 1;
+	bool random_cpu = false;
+	std::string random_player[2];
 	int secret = 0;   // Cheats > Secret character: the fighter in Akira's place (model2a::set_secret_character), 0 none
 	// settings.ini's version: 2 from v0.1.2 (none before). Its upgrades, once, as it's read:
 	//   2: the old default music volume, 20, to the new one, 50 (the music's stereo reverb mended:
 	//      at 20 it's now too quiet); a 20 chosen later is kept (the file then says version 2)
-	static constexpr int VERSION = 3;   // (3: GPU failures saved by older builds forgotten once)
+	static constexpr int VERSION = 4; // migrate an old default two-round versus game to three once
 	int version = VERSION;
+	bool log_file = true, vs_rounds_to_3 = true;
 	bool upgraded = false;   // (an upgrade made as it was read: saved at once)
 	// the 3D's renderer (Display > 3D renderer): 0 the CPU, 1 the GPU, 2 Auto (whichever is faster
 	// here); the GPU's quality (0 exact, 1 fast); and Auto's choices so far on this machine, by
@@ -612,7 +619,11 @@ struct settings
 		num("crt_colours", crt_colours, 0, crt::N_PRESETS - 1);
 		num("gamma", gamma, crt::GAMMA_MIN, crt::GAMMA_MAX);
 		num("frame_limit", frame_limit, -1, 144);
+		if (frame_limit != -1 && frame_limit != 0 && frame_limit != 30 && frame_limit != 60 &&
+			frame_limit != 120 && frame_limit != 144) frame_limit = -1;
 		flag("vsync", vsync);
+		flag("log", log_file);
+		if (auto it = kv.find("language"); it != kv.end()) tr::choice_from(it->second, language);
 		{ int hide = 0; num("hud_hidden", hide, 0, 1); hud_hidden = hide != 0; }
 		flag("debug_mode", debug_mode);
 		num("infinite_energy", infinite_energy, 0, 3);
@@ -631,6 +642,7 @@ struct settings
 		version = 0;
 		num("settings_version", version, 0, 1000);
 		const int read_version = version;
+		vs_rounds_to_3 = read_version < 4;
 		if (version < 2 && music == 20) {
 			music = 50; upgraded = true;
 			fprintf(stderr, "settings: the music volume 20 (the old default) moved to 50, the new one\n");
@@ -653,6 +665,13 @@ struct settings
 		}
 		if (auto it = kv.find("roms_folder"); it != kv.end()) roms_folder = it->second;
 		num("arcade_coins", arcade_coin, -2, 0x18);
+		flag("random_cpu", random_cpu);
+		for (int i = 0; i < 2; ++i) {
+			if (auto it = kv.find(i ? "p2_random_fighter" : "p1_random_fighter"); it != kv.end()) {
+				const auto &v = it->second;
+				if (v == "*" || (v.size() <= 12 && v.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ") == std::string::npos)) random_player[i] = v;
+			}
+		}
 		num("secret_character", secret, 0, 12);
 		if (secret != 9 && secret != 11 && secret != 12) secret = 0;
 		if (ring && (ring < 1300 || ring % 100)) ring = 0;   // 0: by difficulty
@@ -690,6 +709,7 @@ struct settings
 		}
 		fprintf(f, "# Virtua Fighter 2 settings (the in-game menu writes these)\n");
 		fprintf(f, "settings_version = %d\n", version);
+		fprintf(f, "language = %s\nlog = %d\n", tr::choice_key(language), int(log_file));
 		fprintf(f, "haptics = %d\nhaptic_strength = %d\nhaptic_players = %d\n", int(haptics), haptic_strength, haptic_players);
 		fprintf(f, "ios_resolution = %d\nbrightness = %d\npads_swapped = %d\n", ios_resolution, brightness, int(pads_swapped));
 		fprintf(f, "crt_colours = %d\ngamma = %d\n", crt_colours, gamma);
@@ -704,6 +724,9 @@ struct settings
 				int(fullscreen), int(timings), volume, int(arcade), int(smooth_bg), music, effects, aa, int(show_fps), filter, ring, int(smooth), pipelined_at, arcade_coin);
 		fprintf(f, "renderer_3d = %d\ngpu_quality = %d\nauto_3d = %s\n", renderer3d, gpu_quality, auto3d.c_str());
 		fprintf(f, "secret_character = %d\n", secret);
+		fprintf(f, "random_cpu = %d\n", int(random_cpu));
+		for (int i = 0; i < 2; ++i)
+			if (!random_player[i].empty()) fprintf(f, "p%d_random_fighter = %s\n", i + 1, random_player[i].c_str());
 		if (graphics) fprintf(f, "graphics = %d\n", graphics);
 		if (!gpu3d_failed.empty()) fprintf(f, "gpu_3d_failed = %s\n", gpu3d_failed.c_str());
 		if (!roms_folder.empty()) fprintf(f, "roms_folder = %s\n", roms_folder.c_str());
@@ -911,17 +934,6 @@ static int run_game(int argc, char **argv, bool &quit_application)
 #endif
 	if (data.empty()) data = (std::filesystem::path(zip).parent_path() / "vf2_data").string();
 	if (data.empty()) data = "vf2_data";
-	// Without a console (started from the Finder, a launcher), the messages go to log.txt there,
-	// for when something goes wrong.
-	if (!isatty(fileno(stderr))) {
-		std::filesystem::create_directories(data, ec);
-		if (freopen((data + "/log.txt").c_str(), "w", stderr)) setvbuf(stderr, nullptr, _IONBF, 0);
-	}
-	sysinfo::tune();
-	fprintf(stderr, "Virtua Fighter 2 Recomp %s (%s) on %s\n", VF2_VERSION, VF2_DATE, sysinfo::describe().c_str());
-	if (portable) fprintf(stderr, "portable (%s): everything in %s\n", portable, data.c_str());
-	else if (home.find("/AppTranslocation/") != std::string::npos)   // (macOS runs a downloaded app from a hidden copy until it's moved)
-		fprintf(stderr, "run from macOS's hidden copy of the app (App Translocation): a portable.txt beside it isn't seen until the app is moved with the Finder\n");
 	const std::string settings_path = data + "/settings.ini";
 	settings cfg;
 	bool cfg_dirty = false;      // saved (as the menu closes, and at exit) only when the player changed something
@@ -932,6 +944,19 @@ static int run_game(int argc, char **argv, bool &quit_application)
 	// then the command line, win.
 	if (getenv("SteamDeck")) { cfg.fullscreen = true; cfg.aspect = 2; cfg.scale = 2; }
 	cfg.load(settings_path);
+	// Without a console (started from the Finder, a launcher), the messages go to log.txt there,
+	// for when something goes wrong.
+	if (cfg.log_file && !isatty(fileno(stderr))) {
+		std::filesystem::create_directories(data, ec);
+		if (freopen((data + "/log.txt").c_str(), "w", stderr)) setvbuf(stderr, nullptr, _IONBF, 0);
+	}
+	sysinfo::tune();
+	fprintf(stderr, "Virtua Fighter 2 Recomp %s (%s) on %s\n", VF2_VERSION, VF2_DATE, sysinfo::describe().c_str());
+	if (portable) fprintf(stderr, "portable (%s): everything in %s\n", portable, data.c_str());
+	else if (home.find("/AppTranslocation/") != std::string::npos)   // (macOS runs a downloaded app from a hidden copy until it's moved)
+		fprintf(stderr, "run from macOS's hidden copy of the app (App Translocation): a portable.txt beside it isn't seen until the app is moved with the Finder\n");
+
+	tr::set(tr::resolve(cfg.language));
 	if (cfg.upgraded) cfg.save(settings_path);   // (once: a 20 chosen later is the player's)
 	if (arg_scale) cfg.scale = arg_scale;
 	if (arg_aspect >= 0) cfg.aspect = arg_aspect;
@@ -987,7 +1012,7 @@ static int run_game(int argc, char **argv, bool &quit_application)
 	m.set_backdrop_filter(cfg.smooth_bg);
 	m.set_smooth(true);   // the lists kept: smooth motion's pictures (cfg.smooth), and any picture drawn again (redraw)
 
-	const std::string backup_path = data + "/backup1", eeprom_path = data + "/eeprom";
+	const std::string backup_path = data + "/backup1", eeprom_path = data + "/eeprom", rank_path = data + "/ranking-names";
 	// The arcade way's coin setting, which the PC way's free play replaces, kept in settings.ini
 	// (arcade_coins: -1 none to give back, -2 none kept yet); earlier builds kept it in a file of
 	// its own beside the backup, read once here
@@ -1002,6 +1027,12 @@ static int run_game(int argc, char **argv, bool &quit_application)
 	load_backgrounds(m, data + "/backgrounds");
 	load_blob(backup_path, m.backup_ram().data(), m.backup_ram().size());
 	load_blob(eeprom_path, m.eeprom_cells(), 64 * sizeof(u16));
+	if (std::ifstream rank_file(rank_path, std::ios::binary); rank_file) {
+		std::error_code rank_ec;
+		if (std::filesystem::file_size(rank_path, rank_ec) <= 32768 && !rank_ec)
+			m.set_ranking_names(std::string(std::istreambuf_iterator<char>(rank_file), {}));
+	}
+	uint32_t rank_saved = m.ranking_names_version();
 	// The backup as loaded: the autosave writes it once it differs (free play set at boot, the
 	// game's first settings, an arcade setting changed in the first seconds).
 	auto nvram_hash = [&] { return fnv(m.eeprom_cells(), 128, fnv(m.backup_ram().data(), m.backup_ram().size())); };
@@ -1011,6 +1042,12 @@ static int run_game(int argc, char **argv, bool &quit_application)
 	auto save_nvram = [&](bool now) {
 		if (quit_after >= 0 && !test_saves) return;   // test runs leave the saves alone
 		const uint64_t h = nvram_hash();
+		if (rank_saved != m.ranking_names_version()) {
+			const auto names = m.ranking_names();
+			if (now ? save_blob(rank_path, names.data(), names.size()) :
+				(saver.put(rank_path, names.data(), names.size()), true))
+				rank_saved = m.ranking_names_version();
+		}
 		if (h == saved_hash && !(now && nv_put)) return;
 		std::filesystem::create_directories(data, ec);
 		if (!now) {
@@ -1051,8 +1088,24 @@ static int run_game(int argc, char **argv, bool &quit_application)
 			// MAME comparisons are vf2run's, from MAME's own factory settings, not this.)
 			if (m.assignment(model2a::game_assignment::version) == 0) m.set_assignment(model2a::game_assignment::version, 1);
 		}
+		if (cfg.vs_rounds_to_3 && m.assignment(model2a::game_assignment::match_vs) >= 0) {
+			cfg.vs_rounds_to_3 = false;
+			cfg_dirty = true;
+			if (m.assignment(model2a::game_assignment::match_vs) == 2) m.set_assignment(model2a::game_assignment::match_vs, 3);
+		}
 		m.set_ring_width(cfg.ring);
-		if (!m.set_secret_character(cfg.secret)) fprintf(stderr, "secret character: not the program known\n");
+		for (int p = 0; p < 2; ++p) {
+			if (!m.set_random_player(p, cfg.random_player[p])) {
+				cfg.random_player[p] = "*";
+				m.set_random_player(p, "*");
+				cfg_dirty = true;
+			}
+		}
+		m.set_random_opponents(cfg.random_cpu);
+		const bool random_players = !cfg.random_player[0].empty() || !cfg.random_player[1].empty();
+		const int secret = random_players && (cfg.secret == 11 || cfg.secret == 12) ? 0 : cfg.secret;
+		if (!m.set_secret_character(secret)) fprintf(stderr, "secret character: not the program known\n");
+		if (!m.apply_random_fighters()) fprintf(stderr, "random fighters: not the program known\n");
 		// The PC way plays free: the arcade's coin setting is kept (settings.ini's arcade_coins) before
 		// FREE PLAY replaces it, and the arcade way gives it back. Free play the PC way set before it
 		// was kept (earlier builds) gives back the factory's (a coin a credit); FREE PLAY the player
@@ -2299,6 +2352,14 @@ static int run_game(int argc, char **argv, bool &quit_application)
 	// once while the boot runs unseen, not the last picture held.
 	// the arcade settings as their page opened (and the ring): see arcade_page
 	std::optional<std::array<int, 10>> assign_before;
+	std::optional<std::tuple<std::string, std::string, bool>> random_before;
+	bool freecam_wanted = false;
+	auto set_freecam = [&](bool on) {
+		if (on == m.freecam()) return;
+		finish_async(false);
+		m.set_freecam(on);
+		if (shown_pic) redraw_shown();
+	};
 	auto reset_game = [&] {
 #if defined(VF2_IOS)
 		feedback.stop(pads);
@@ -2307,6 +2368,8 @@ static int run_game(int argc, char **argv, bool &quit_application)
 		ahead = {};   // (a frame run during the last present: its picture not drawn)
 		shown_pic.reset();
 		assign_before.reset();   // a restart applies them
+		random_before.reset();
+		freecam_wanted = false; set_freecam(false);
 		menu.close();
 		paused = false;
 		SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
@@ -2337,14 +2400,25 @@ static int run_game(int argc, char **argv, bool &quit_application)
 		p.items.push_back({ "V-Sync", "Present at a display refresh when supported.",
 			[&] { int mode = 0; return on_off(SDL_GetRenderVSync(ren, &mode) && mode != 0); },
 			[&](int) { if (SDL_SetRenderVSync(ren, cfg.vsync ? 0 : 1)) { cfg.vsync = !cfg.vsync; cfg_dirty = true; } } });
-		p.items.push_back({ "Interpolation limit", "Limit extra Smooth Motion pictures, leaving original game frames intact.",
-			[&] { return cfg.frame_limit < 0 ? std::string("Screen") : cfg.frame_limit == 0 ? std::string("Off") : std::to_string(cfg.frame_limit); },
+		p.items.push_back({ "Frame limit",
+			"The most pictures shown a second. Screen's: one for each refresh of your screen. Off: no limit. Only the pictures change: the game always runs at the arcade's own speed.",
+			[&] {
+				if (cfg.frame_limit == 0) return std::string(tr::OFF);
+				if (cfg.frame_limit < 0) {
+					const SDL_DisplayMode *dm = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(win));
+					return tr::fill(tr::D_FRAME_LIMIT_SCREEN, {{"n", std::to_string(int(std::lround(dm && dm->refresh_rate > 0 ? dm->refresh_rate : 60.0f)))}});
+				}
+				return std::to_string(cfg.frame_limit);
+			},
 			[&](int d) {
-				static constexpr int limits[] = { -1, 0, 60, 120, 144 };
+				static constexpr int limits[] = { 0, 30, 60, 120, 144, -1 };
 				const auto it = std::find(std::begin(limits), std::end(limits), cfg.frame_limit);
 				cfg.frame_limit = limits[wrap(int(it - std::begin(limits)) + d, int(std::size(limits)))];
 				cfg_dirty = true;
 			} });
+		p.items.push_back({ "Free camera", "Fly with the two sticks, LT/RT down/up and Y to reset. Change this setting or press Back + R3 to stop. Only the picture changes; this setting is off after restarting.",
+			[&] { return on_off(freecam_wanted); },
+			[&](int) { freecam_wanted = !freecam_wanted; } });
 		p.items.push_back({ "Fight HUD", "Show or hide health bars, names and the timer during fights.",
 			[&] { return on_off(!cfg.hud_hidden); },
 			[&](int) {
@@ -2461,6 +2535,28 @@ static int run_game(int argc, char **argv, bool &quit_application)
 			[&] { return on_off(SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN); },
 			[&](int) { set_fullscreen(!(SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN)); } });
 #endif
+		menu_page picture{"Picture", "", {}}, quality{"Quality", "", {}}, colours{"Screen filter and colours", "", {}};
+		std::vector<menu_item> timing;
+		for (auto &item : p.items) {
+			const auto &name = item.label;
+			if (name == "Picture shape" || name == "Fight HUD" || name == "Show FPS" || name == "Fullscreen")
+				picture.items.push_back(std::move(item));
+			else if (name == "Brightness" || name == "Gamma" || name == "CRT colours" || name == "Screen filter" || name == "Background filter")
+				colours.items.push_back(std::move(item));
+			else if (name == "V-Sync" || name == "Frame limit" || name == "Smooth motion" || name == "Free camera")
+				timing.push_back(std::move(item));
+			else quality.items.push_back(std::move(item));
+		}
+		p.items.clear();
+		auto page = [&](menu_page sub, const char *help) {
+			sub.items.push_back(back_item());
+			const std::string label = sub.name;
+			p.items.push_back({ label, help, {}, {}, [&, sub = std::move(sub)] { menu.push(sub); } });
+		};
+		page(std::move(picture), "Set the picture shape, fight HUD and FPS display.");
+		page(std::move(quality), "Set native resolution and renderer quality.");
+		page(std::move(colours), "Set screen filters, brightness, gamma and arcade colours.");
+		for (auto &item : timing) p.items.push_back(std::move(item));
 		p.items.push_back(back_item());
 		return p;
 	};
@@ -2489,6 +2585,13 @@ static int run_game(int argc, char **argv, bool &quit_application)
 	};
 	auto game_page = [&] {
 		menu_page p{ "Game", "", {} };
+		p.items.push_back({ "Language", "The menus' language. Auto follows the system's. The game's own text is unchanged.",
+			[&] { return tr::choice_name(cfg.language); },
+			[&](int d) {
+				cfg.language = tr::step(cfg.language, d); cfg_dirty = true;
+				tr::set(tr::resolve(cfg.language));
+				menu.set_language();
+			} });
 		p.items.push_back({ "Play style",
 			"PC skips the boot screen and is always free play. Arcade has the boot screen, coins and credits, like the real cabinet: Start needs a credit, and Coin adds one (5 and 6, or set it in Controls: a key, or a pad button such as View); its coin settings are kept for it. Changing it restarts the game.",
 			[&] { return std::string(cfg.arcade ? "Arcade" : "PC"); },
@@ -2497,6 +2600,9 @@ static int run_game(int argc, char **argv, bool &quit_application)
 				apply_play_style();
 				reset_game();   // (boot gives the coin setting to the style now in use)
 			} });
+		p.items.push_back({ "Log file", "Save the app's diagnostic log from the next launch.",
+			[&] { return on_off(cfg.log_file); },
+			[&](int) { cfg.log_file = !cfg.log_file; cfg_dirty = true; } });
 		p.items.push_back({ "Reset game",
 			"Restarts the game, like switching the arcade off and on. Rankings and settings are kept. (F3)",
 			{}, {}, [&] { reset_game(); } });
@@ -2547,7 +2653,7 @@ static int run_game(int argc, char **argv, bool &quit_application)
 			[&] {
 				if (!cfg.vs_stage) return std::string("Off");
 				if (cfg.vs_stage == model2a::VS_LAST_STAGE) return std::string("Dural");
-				return "Stage " + std::to_string(cfg.vs_stage + 1);
+				return tr::fill(tr::A_STAGE_N, {{"n", std::to_string(cfg.vs_stage + 1)}});
 			},
 			[&](int d) { cfg.vs_stage = std::clamp(cfg.vs_stage + d, 0, model2a::VS_LAST_STAGE); cfg_dirty = true; } });
 		choice("Continue", "Off ends the game when you lose to the computer.", ga::continues, [&](int v) { return on_off(v); });
@@ -2579,9 +2685,43 @@ static int run_game(int argc, char **argv, bool &quit_application)
 		p.items.push_back(back_item());
 		return p;
 	};
+	auto seed_group = [&](int pl, char initial) {
+		menu_page p{ "Choose seed", "", {} };
+		const auto &names = m.random_fighter_names();
+		for (auto it = names.lower_bound(std::string(1, initial)); it != names.end() && !it->first.empty() && it->first[0] == initial; ++it) {
+			const std::string name = it->first;
+			p.items.push_back({ name, "Use this named seed for the selected fighter.", {}, {}, [&, pl, name] {
+				cfg.random_player[pl] = name; cfg_dirty = true; menu.pop(); menu.pop();
+			} });
+		}
+		p.items.push_back(back_item());
+		return p;
+	};
+	auto seeds_page = [&](int pl) {
+		menu_page p{ "Choose seed", "", {} };
+		const auto &names = m.random_fighter_names();
+		for (char initial = 'A'; initial <= 'Z'; ++initial) {
+			const std::string bucket(1, initial);
+			const auto it = names.lower_bound(bucket);
+			if (it != names.end() && it->first.starts_with(bucket))
+				p.items.push_back({ bucket, "Choose the first letter of the seed.", {}, {}, [&, pl, initial] { menu.push(seed_group(pl, initial)); } });
+		}
+		p.items.push_back(back_item());
+		return p;
+	};
 	auto cheats_page = [&] {
 		if (!assign_before) assign_before = assignments_now();
 		menu_page p{ "Cheats: a change restarts the game when the menu closes", "", {} };
+		if (!random_before) random_before = std::make_tuple(cfg.random_player[0], cfg.random_player[1], cfg.random_cpu);
+		for (int pl = 0; pl < 2; ++pl) {
+			p.items.push_back({ pl ? "Player 2 fighter" : "Player 1 fighter", "Normal uses the original fighters; Random makes a fighter. For a named seed, open Choose seed below.",
+				[&, pl] { const auto &f = cfg.random_player[pl]; return f.empty() ? std::string(tr::FIGHTER_NORMAL) : f == "*" ? std::string(tr::FIGHTER_RANDOM) : f; },
+				[&, pl](int) { cfg.random_player[pl] = cfg.random_player[pl].empty() ? "*" : ""; cfg_dirty = true; } });
+			p.items.push_back({ pl ? "Choose Player 2 seed" : "Choose Player 1 seed", "A named seed makes the same fighter and move set on every device.",
+				{}, {}, [&, pl] { menu.push(seeds_page(pl)); } });
+		}
+		p.items.push_back({ "Random opponents", "Choose whether computer opponents use random fighters.",
+			[&] { return on_off(cfg.random_cpu); }, [&](int) { cfg.random_cpu = !cfg.random_cpu; cfg_dirty = true; } });
 		p.items.push_back({ "Fight switches", "Set energy, knockouts, time, ring size and Jacky's bird.",
 			[&] { return on_off(cfg.infinite_energy || cfg.one_hit_ko || cfg.no_time_limit || cfg.ring_cheat || cfg.jacky_bird); },
 			{}, [&] { menu.push(fight_switches_page()); } });
@@ -2603,14 +2743,14 @@ static int run_game(int argc, char **argv, bool &quit_application)
 	auto key_name = [](SDL_Scancode k) {
 		if (!k) return std::string("-");
 		const char *n = SDL_GetScancodeName(k);
-		return n && *n ? std::string(n) : "Key " + std::to_string(int(k));
+		return n && *n ? std::string(n) : tr::fill(tr::CTL_KEY_N, {{"n", std::to_string(int(k))}});
 	};
 	auto pad_name = [&](int p) {
 		const std::string &c = cfg.ctl[p].pad_choice;
 		const char *nm = pads[p] ? SDL_GetGamepadName(pads[p]) : nullptr;
-		std::string now = pads[p] ? (nm && *nm ? nm : "Gamepad") : "";
+		std::string now = pads[p] ? (nm && *nm ? nm : tr::get(tr::CTL_GAMEPAD)) : "";
 		if (c == "none") return std::string("None");
-		if (c == "auto") return now.empty() ? std::string("Any pad (none connected)") : "Any pad: " + now;
+		if (c == "auto") return now.empty() ? std::string(tr::CTL_ANY_PAD_NONE) : tr::fill(tr::CTL_ANY_PAD, {{"pad", now}});
 		return now.empty() ? std::string("Chosen pad (not connected)") : now;
 	};
 	// the pad choices: any free pad, each connected pad, none
@@ -2640,8 +2780,7 @@ static int run_game(int argc, char **argv, bool &quit_application)
 					"Select, then press the key to use. Delete clears it.",
 				[&, p, slot, a] { return key_name(key_of(p, slot, a)); }, {},
 				[&, p, slot, a] {
-					menu.capture(std::string("Press a key for ") + CONTROL_NAMES[a] + (p ? " (player 2)" : " (player 1)") +
-								 ". Backspace or Delete clears it, Esc keeps it.",
+					menu.capture(tr::fill(p ? tr::CTL_PRESS_KEY_P2 : tr::CTL_PRESS_KEY_P1, {{"control", menu_locale::translate(CONTROL_NAMES[a])}}),
 						[&, p, slot, a](const SDL_Event &e) {
 							if (e.type != SDL_EVENT_KEY_DOWN) return false;
 							const SDL_Scancode k = e.key.scancode == SDL_SCANCODE_BACKSPACE || e.key.scancode == SDL_SCANCODE_DELETE ? SDL_SCANCODE_UNKNOWN : e.key.scancode;
@@ -2671,8 +2810,7 @@ static int run_game(int argc, char **argv, bool &quit_application)
 												   "The d-pad and left stick always move.",
 				[&, p, slot, a] { return player_controls::pad_label(pad_of(p, slot, a)); }, {},
 				[&, p, slot, a] {
-					menu.capture(std::string("Press a pad button for ") + CONTROL_NAMES[a] + (p ? " (player 2)" : " (player 1)") +
-								 (a >= C_COIN && !slot ? ". Esc keeps it; Delete clears it." : ". View or Esc keeps it; Delete clears it."),
+					menu.capture(tr::fill(a >= C_COIN && !slot ? (p ? tr::CTL_PRESS_PAD_P2 : tr::CTL_PRESS_PAD_P1) : (p ? tr::CTL_PRESS_PAD_VIEW_P2 : tr::CTL_PRESS_PAD_VIEW_P1), {{"control", menu_locale::translate(CONTROL_NAMES[a])}}),
 						[&, p, slot, a](const SDL_Event &e) {
 							int code = PAD_NONE;
 							if (e.type == SDL_EVENT_KEY_DOWN) {
@@ -2786,6 +2924,7 @@ static int run_game(int argc, char **argv, bool &quit_application)
 		if (sound_paused) SDL_PauseAudioStreamDevice(audio); else SDL_ResumeAudioStreamDevice(audio);
 	};
 	auto open_menu = [&] {
+		if (!menu.is_open()) freecam_wanted = m.freecam();
 #if defined(VF2_IOS)
         haptic_discard_pending=true; // emulation worker may still own the matcher
 #endif
@@ -3031,6 +3170,7 @@ static int run_game(int argc, char **argv, bool &quit_application)
 					if (!timings) SDL_SetWindowTitle(win, title_base);
 				}
 				else if (e.key.scancode == SDL_SCANCODE_F3) reset_game();
+				else if (e.key.scancode == SDL_SCANCODE_F4) { freecam_wanted = !m.freecam(); set_freecam(freecam_wanted); }
 				else if (e.key.scancode == SDL_SCANCODE_F5) set_scale(scale % MAX_SCALE + 1);
 				else if (e.key.scancode == SDL_SCANCODE_F6) set_shape((aspect_i + 1) % N_ASPECTS);
 				else if (e.key.scancode == SDL_SCANCODE_F11 || fullscreen_key(e.key)) set_fullscreen(!(SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN));
@@ -3057,11 +3197,12 @@ static int run_game(int argc, char **argv, bool &quit_application)
 				if (save_settings()) cfg_dirty = false;   // (else tried again within 3 s)
 			}
 			// the arcade settings are read as the game starts: restart it if one is different
-			if (assign_before) {
-				const bool changed = *assign_before != assignments_now();
-				assign_before.reset();
-				if (changed) reset_game();
-			}
+			const bool arcade_changed = assign_before && *assign_before != assignments_now();
+			const bool fighters_changed = random_before &&
+				*random_before != std::make_tuple(cfg.random_player[0], cfg.random_player[1], cfg.random_cpu);
+			assign_before.reset(); random_before.reset();
+			if (arcade_changed || fighters_changed) reset_game();
+			else set_freecam(freecam_wanted);
 			pstate[0] = pstate[1] = pad_state{};   // the button that closed it isn't a move
 			pstate[0].back_was = pstate[1].back_was = true;
 			pstate[0].back_combo = pstate[1].back_combo = true;
@@ -3076,12 +3217,62 @@ static int run_game(int argc, char **argv, bool &quit_application)
         }
         if (ios_background) { SDL_Delay(30); continue; }
 #endif
+		const uint64_t fc_now = SDL_GetTicksNS();
+		static uint64_t fc_last = fc_now;
+		static bool fc_combo_was[2] = {};
+		const double fc_dt = std::min(0.067, double(fc_now - fc_last) / 1e9);
+		fc_last = fc_now;
+		for (int p = 0; p < 2; ++p) {
+			SDL_Gamepad *g = pads[p];
+			const bool combo = g && SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_BACK) &&
+				SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_RIGHT_STICK);
+			if (!menu.is_open() && combo && !fc_combo_was[p]) {
+				freecam_wanted = !m.freecam(); set_freecam(freecam_wanted);
+			}
+			fc_combo_was[p] = combo;
+		}
+		if (m.freecam() && !menu.is_open()) {
+			double fwd = 0, right = 0, up = 0, yaw = 0, pitch = 0;
+			const bool *keys = SDL_GetKeyboardState(nullptr);
+			fwd += keys[SDL_SCANCODE_W] - keys[SDL_SCANCODE_S];
+			right += keys[SDL_SCANCODE_D] - keys[SDL_SCANCODE_A];
+			up += keys[SDL_SCANCODE_E] - keys[SDL_SCANCODE_Q];
+			yaw += keys[SDL_SCANCODE_RIGHT] - keys[SDL_SCANCODE_LEFT];
+			pitch += keys[SDL_SCANCODE_UP] - keys[SDL_SCANCODE_DOWN];
+			bool reset_cam = keys[SDL_SCANCODE_R];
+			if (SDL_Gamepad *g = pads[0] ? pads[0] : pads[1]) {
+				auto axis = [&](SDL_GamepadAxis a) {
+					const double v = std::clamp(SDL_GetGamepadAxis(g, a) / 32767.0, -1.0, 1.0);
+					return std::copysign(std::max(0.0, (std::abs(v) - 0.15) / 0.85), v);
+				};
+				fwd -= axis(SDL_GAMEPAD_AXIS_LEFTY); right += axis(SDL_GAMEPAD_AXIS_LEFTX);
+				up += axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) - axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER);
+				yaw += axis(SDL_GAMEPAD_AXIS_RIGHTX); pitch -= axis(SDL_GAMEPAD_AXIS_RIGHTY);
+				reset_cam = reset_cam || SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_NORTH);
+			}
+			if (fwd || right || up || yaw || pitch || reset_cam) {
+				finish_async(false);
+				if (reset_cam) m.freecam_reset();
+				const double step = m.freecam_unit() * fc_dt / 3;
+				m.freecam_fly(float(step*fwd), float(step*right), float(step*up), float(120*fc_dt*yaw), float(120*fc_dt*pitch));
+				if (paused && shown_pic) redraw_shown();
+			}
+		}
 		const bool stopped = paused || menu.is_open();
 		int due = 0;
 		bool draw_into_texture = false;   // the newest frame, drawn straight into the texture after the frames
 		bool held = false;                // the newest frame held back by scene sync
 		const bool ff = !stopped && SDL_GetKeyboardState(nullptr)[SDL_SCANCODE_TAB];   // Tab held: flat out
 		const uint64_t work_t0 = SDL_GetTicksNS();
+		const double screen_rate = screen_hz_now > 0 ? double(screen_hz_now) : 60.0;
+		double picture_cap = cfg.frame_limit == 0 ? 1e6 : cfg.frame_limit < 0 ? screen_rate : double(cfg.frame_limit);
+		if (vsync_now != 0 && picture_cap >= screen_rate * 0.95)
+			picture_cap = std::max(picture_cap, screen_rate + 1.0);
+		if (smooth_limit) picture_cap = std::min(picture_cap, 60.0);
+		smooth_budget = std::min(2.0, smooth_budget + double(work_t0 - smooth_budget_t) * picture_cap / 1e9);
+		smooth_budget_t = work_t0;
+		const bool capped_low = picture_cap < FRAME_HZ * 0.95;
+		const bool frame_picture = !capped_low || smooth_budget >= 1 || stopped || ff;
 		bool sound_full = false;   // over 300 ms queued: no frames run this pass
 		if (stopped) restart_clock();
 		else {
@@ -3180,6 +3371,7 @@ static int run_game(int argc, char **argv, bool &quit_application)
 				, &ios
 #endif
 			);
+			if (m.freecam()) live[0] = live[1] = live[2] = 0;
 			m.m_in0 = ports[input_script::IN0] & ~live[0];
 			m.m_in1 = ports[input_script::IN1] & ~live[1];
 			m.m_in2 = ports[input_script::IN2] & ~live[2];
@@ -3217,7 +3409,7 @@ static int run_game(int argc, char **argv, bool &quit_application)
 			// Behind (several frames to run at once), only the last is drawn: the others wouldn't be
 			// seen. (The 3D of a frame not drawn is drawn with the next, as MAME draws it; with scene
 			// sync every frame's 3D is set up, as it may be shown two frames on, and drawn if it is.)
-			const bool last = i == due - 1 || script.shots.count(game_frame) ||
+			const bool last = (i == due - 1 && frame_picture) || script.shots.count(game_frame) ||
 				(quit_after >= 0 && int64_t(game_frame) + 1 >= quit_after);
 			if (audio && !ff && SDL_GetAudioStreamQueued(audio) == 0 && shown) load.starved++, pass_starved++;
 			const uint64_t te = SDL_GetTicksNS(), waited = m.render_waited_ns();
@@ -3280,21 +3472,14 @@ static int run_game(int argc, char **argv, bool &quit_application)
 		bool smooth_now = false;
 		float alpha = 1;
 		{
-			const uint64_t bt = SDL_GetTicksNS();
-			// (a picture each refresh: the screen's rate when it's faster than 120, as VF1's; only while vsync
-			// is on: off, forced so in a driver's settings, nothing paces the passes to the screen, 120 a
-			// second then, as VF1's and VF3's)
-			const double standard_rate = screen_hz_now > 0 && vsync_now != 0 ? screen_hz_now : 120.0;
-			const double cap = cfg.frame_limit == 0 ? 1e6 : cfg.frame_limit < 0 ? standard_rate : std::max(60, cfg.frame_limit);
-			const double smooth_rate = smooth_limit ? std::min(60.0, cap) : cap;
-			smooth_budget = std::min(2.0, smooth_budget + double(bt - smooth_budget_t) * smooth_rate / 1e9);
-			smooth_budget_t = bt;
 			const bool unseen = !hidden && (SDL_GetWindowFlags(win) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_OCCLUDED));
 			if (smooth_on() && !stopped && !ff && last_shown && !held && !unseen && (draw_into_texture || (due == 0 && !took_ahead && smooth_budget >= 1))) {
 				smooth_now = true;
 				smooth_budget = std::max(0.0, smooth_budget - 1);
 				alpha = float(std::clamp(frame_clock - double(frames_run), 0.0, 1.0));
 				draw_into_texture = true;
+			} else if (draw_into_texture && capped_low) {
+				smooth_budget = std::max(0.0, smooth_budget - 1);
 			}
 		}
 #if defined(VF2_IOS)
@@ -3584,7 +3769,7 @@ static int run_game(int argc, char **argv, bool &quit_application)
 		// present waits (see emu_job): not for a frame whose picture the test run writes, nor its last
 		bool ran_ahead = false;
 		uint64_t ahead_ns = 0, ahead_waited = 0;
-		if (emu_threaded && running && shown && smooth_on() && !paused && !menu.is_open() && !ff && !sound_full &&
+		if (emu_threaded && running && shown && smooth_on() && !capped_low && !paused && !menu.is_open() && !ff && !sound_full &&
 			!script.shots.count(game_frame) && !(quit_after >= 0 && int64_t(game_frame) + 1 >= quit_after) &&
 			frame_clock + FRAME_HZ / (hidden || screen_hz_now <= 0 ? 120.0 : double(screen_hz_now)) >= double(frames_run + 1)) {
 			if (audio && SDL_GetAudioStreamQueued(audio) == 0) load.starved++, pass_starved++;

@@ -14,6 +14,7 @@
 #include "parallel.h"
 #include <zlib.h>
 #include <chrono>
+#include <random>
 
 // ---------------------------------------------------------------------------------------------
 // The TGP (MB86234): MAME's copro_tgp_* maps. Its FIFOs are the board's (fifo_pop/fifo_push).
@@ -150,7 +151,7 @@ struct model2a::tgp_bus : mb86233_bus
 		offs_t index = ie <= 0x17 ? (im | 0x800000) >> ie : 0;
 		if (index == 0x4000)
 			index = 0x3fff;
-		u32 result = tables[index | 0x4000];
+		u32 result = tables[(index | 0x4000) & 0xffff];   // (the tables' 64K words: a far index (ie < 9, a program's own, as a snapshot's can be) read past them)
 		if (s0 ^ s1 ^ s2)
 			result >>= 16;
 		if (s2)
@@ -165,10 +166,11 @@ mb86233_device &model2a::tgp() { return m_tgp->cpu; }
 
 // ---------------------------------------------------------------------------------------------
 
-model2a::model2a(romset::result &&roms)
+model2a::model2a(romset::result &&roms, bool recompile)
 	: m_roms(std::move(roms)), m_rom(m_roms.regions[romset::MAINCPU]), m_data(m_roms.regions[romset::MAIN_DATA]),
 	  m_cpu(*this)
 {
+	for (const std::vector<u8> &r : m_roms.regions) m_rom_hash = m_rom_hash * 0x100000001B3ull ^ m2::state_hash(r.data(), r.size());
 	m_tgp = std::make_unique<tgp_bus>(*this);
 	m_ram200.assign(0x40000, 0);
 	m_workram.assign(0x100000, 0);
@@ -194,6 +196,7 @@ model2a::model2a(romset::result &&roms)
 	m_video->m_fbvramA = m_fbvram_a.data();
 	m_video->m_fbvramB = m_fbvram_b.data();
 	resize_screen();
+	setup_pages();
 	m_cpu.on_irq_ack = [this](int line, offs_t) { m_irq_count[line & 3]++; };
 	// I80960KB at 50 MHz / 2; MB86234 at 50 MHz, a cycle every 3 clocks
 	m_sched[CPU_I960].set_rate(25000000);
@@ -205,7 +208,7 @@ model2a::model2a(romset::result &&roms)
 	// iOS forbids the writable/executable memory used by SLJIT.  VF2_DISABLE_JIT is
 	// deliberately a compile-time guard so an App Store build cannot opt into it.
 #if !defined(VF2_DISABLE_JIT)
-	if (!getenv("VF2_INTERP")) use_native();
+	if (recompile && !getenv("VF2_INTERP")) use_native();
 #endif
 }
 
@@ -322,19 +325,31 @@ void assignments_sign(std::vector<u8> &b)
 	b[ASSIGN_CRC] = u8(crc);
 	b[ASSIGN_CRC + 1] = u8(crc >> 8);
 }
-}
 
-int model2a::assignment(game_assignment a) const
+int assignment_in(const std::vector<u8> &b, model2a::game_assignment a)
 {
-	if (!assignments_valid(m_backup)) return -1;
+	if (!assignments_valid(b)) return -1;
 	const assignment_at &s = ASSIGNMENTS[int(a)];
-	const u8 v = m_backup[s.at];
+	const u8 v = b[s.at];
 	if (s.bit) {
 		const bool set = v & s.bit;
 		// ADVERTISE SOUND and CONTINUE are on while their bit is clear
-		return (a == game_assignment::advertise_sound || a == game_assignment::continues) ? !set : set;
+		return (a == model2a::game_assignment::advertise_sound || a == model2a::game_assignment::continues) ? !set : set;
 	}
 	return std::clamp(int(v), s.lo, s.hi);
+}
+}
+
+int model2a::assignment(game_assignment a) const { return assignment_in(m_backup, a); }
+
+bool model2a::set_vs_rounds_in(std::vector<u8> &backup, int rounds)
+{
+	const assignment_at &s = ASSIGNMENTS[int(game_assignment::match_vs)];
+	rounds = std::clamp(rounds, s.lo, s.hi);
+	if (backup.size() < ASSIGN_END || assignment_in(backup, game_assignment::match_vs) < 0 || backup[s.at] == rounds) return false;
+	backup[s.at] = u8(rounds);
+	assignments_sign(backup);
+	return true;
 }
 
 int model2a::fight_energy_limit() const
@@ -560,10 +575,20 @@ void model2a::use_interpreter()
 // restarted itself (it leaves a marker at 0x59cfe0 first, 0x6116c); neither on a power-on. Here
 // only its countdown gets shorter: `mov 1,r15` puts 1 in it, so the boot moves on at the next
 // frame, as it does at frame 724. Checked against the whole routine (0xa834-0xa9a3, both states).
+static const u8 MOV_1_R15[4] = { 0x01, 0x1e, 0x78, 0x5c }, SHLO_7_5_R15[4] = { 0x07, 0x5e, 0x79, 0x59 };   // 5c781e01, 59795e07
 bool model2a::shorten_warning()
 {
-	static const u8 mov_1_r15[4] = { 0x01, 0x1e, 0x78, 0x5c };   // 5c781e01 (was 59795e07)
-	return patch_program(0xa950, mov_1_r15, 4, 0xa834, 0xa9a4 - 0xa834, 0x4bbdbdf6);
+	return patch_program(0xa950, MOV_1_R15, 4, 0xa834, 0xa9a4 - 0xa834, 0x4bbdbdf6);
+}
+
+// The WARNING's countdown as the game has it again (an online match shortens it on both sides, the boot unseen:
+// after it, a player who sees the boot sees it whole)
+void model2a::restore_warning()
+{
+	auto &rom = m_roms.regions[romset::MAINCPU];
+	if (rom.size() < 0xa954 || memcmp(&rom[0xa950], MOV_1_R15, 4) != 0) return;
+	memcpy(&rom[0xa950], SHLO_7_5_R15, 4);
+	if (m_rec) m_rec->code_changed(0xa950, 4);
 }
 
 // The player select's fighters by slot (0x33e4c: Akira, Pai, Lau, Wolf, Jeffry, Kage, Sarah,
@@ -572,6 +597,16 @@ bool model2a::shorten_warning()
 // the select loads it by, and its portrait) and for the name and profile it shows (3, ldob). The
 // first ones are pointed at a copy past the program's end (in the 2 MB ROM space, zeros there),
 // Akira's slot the secret character; the name and profile stay Akira's. 0 puts it all back.
+int model2a::select_slot_fighter(int slot) const
+{
+	static constexpr u32 FIRST_SET = 0x3213c, TABLE = 0x33e4c, COPY = 0x1fff00;
+	const auto &rom = m_roms.regions[romset::MAINCPU];
+	if (slot < 0 || slot >= 10 || rom.size() < COPY + 11) return -1;
+	u32 t = 0;
+	memcpy(&t, &rom[FIRST_SET + 4], 4);
+	return t == TABLE || t == COPY ? rom[t + u32(slot)] : -1;
+}
+
 bool model2a::set_secret_character(int fighter)
 {
 	static constexpr u32 TABLE = 0x33e4c, COPY = 0x1fff00, N = 11;
@@ -606,6 +641,7 @@ bool model2a::set_secret_character(int fighter)
 // goes against the horizontal scroll, its y with the vertical; found by matching the backdrop
 // drawn a frame on, moved back, to the frame before's)
 constexpr double BACKDROP_SX = -1, BACKDROP_SY = 1;
+constexpr double FC_SKY_SX = 1, FC_SKY_SY = -1;   // (the free camera's: the backdrop's way for a yaw to the right, a pitch up)
 
 // a / b for the scheduler's times: the same quotient, in 64 bits when they fit (a 128-bit
 // division is a library call)
@@ -631,7 +667,10 @@ void model2a::reset()
 	render_wait();
 	m_ring_own_kept = false;
 	m_selected_vs_stage = 0;
+	m_snd_queue.clear();
+	m_snd_next = 0;
 	m_cur_2d.reset();   // (what was kept for drawing pictures again belongs to the run before)
+	m_snap_epoch++;     // (states saved before: the next save copies everything)
 	m_video->smooth_reset();
 	m_last_pic.reset();
 	m_ram_log.clear();
@@ -685,9 +724,338 @@ void model2a::reset()
 	m_link_mode_edge = 0;
 	m_link_t0 = 0;
 	m_link_delivered = m_link_in_step = false;
-	if (!m_link_fast) timer_adjust(T_UART, AS_PER_SEC / 1000000);
+	if (!m_link_fast && !m_sound_only) timer_adjust(T_UART, AS_PER_SEC / 1000000);   // (a sound board alone: its bytes' own, sound_bytes)
 	irq_update();
 	set_input_line(L_TGP_HALT, ASSERT_LINE);   // model2_tgp_state: the TGP waits for its program
+}
+
+void model2a::power_on()
+{
+	render_wait();
+	std::fill(m_ram200.begin(), m_ram200.end(), 0);
+	std::fill(m_workram.begin(), m_workram.end(), 0);
+	m_ring_own_kept = false;   // (fight_cheats: the ring's width the game sets, found again from the next match)
+	std::fill(m_bufferram.begin(), m_bufferram.end(), 0);
+	std::fill(m_backup.begin(), m_backup.end(), 0xff);
+	std::fill(m_cpuctl.begin(), m_cpuctl.end(), 0);
+	std::fill(m_palram.begin(), m_palram.end(), 0);
+	std::fill(m_colorxlat.begin(), m_colorxlat.end(), 0);
+	std::fill(m_fbvram_a.begin(), m_fbvram_a.end(), 0);
+	std::fill(m_fbvram_b.begin(), m_fbvram_b.end(), 0);
+	std::fill(m_tex0.begin(), m_tex0.end(), 0);
+	std::fill(m_tex1.begin(), m_tex1.end(), 0);
+	std::fill(m_lumaram.begin(), m_lumaram.end(), 0);
+	std::fill(m_m2comm_share.begin(), m_m2comm_share.end(), 0);
+	std::fill(m_tiles.tile_ram.begin(), m_tiles.tile_ram.end(), 0);
+	std::fill(m_tiles.char_ram.begin(), m_tiles.char_ram.end(), 0);
+	m_tiles.char_version++;
+	m_tiles.mark_dirty();
+	m_pens.fill(0xff000000);
+	m_palette_dirty = true;
+	for (int k = 0; k < 4; k++) m_video->note_ram(k);
+	m_eeprom = eeprom93c46{};
+	std::fill(std::begin(m_eeprom.cells), std::end(m_eeprom.cells), 0xffff);
+	m_cpu.power_on();
+	m_tgp->cpu.power_on();
+	std::fill(std::begin(m_tgp->prog), std::end(m_tgp->prog), 0);
+	std::fill(std::begin(m_tgp->ram0), std::end(m_tgp->ram0), 0);
+	std::fill(std::begin(m_tgp->ram1), std::end(m_tgp->ram1), 0);
+	m_tgp->bank_reg = m_tgp->sincos_base = m_tgp->inv_base = m_tgp->isqrt_base = 0;
+	std::fill(std::begin(m_tgp->atan_base), std::end(m_tgp->atan_base), 0);
+	m_video->power_on();
+	m_coproctl = m_coprocnt = m_geoctl = m_geocnt = m_geo_write_start = 0;
+	m_videocontrol = m_framenum = 0;
+	m_render_test_mode = m_render_mode = m_render_unk = false;
+	m_in0 = m_in1 = m_in2 = m_sw = 0xff;
+	m_link_byte = 0;
+	reset();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Save states. The state: a header (for this board's saves only), the RAMs at fixed places, then the
+// rest (state()). A save into a buffer this board saved before, since its last reset, copies only the
+// device memories' pages written since; the RAMs the i960's recompiled code writes directly, and
+// buffer RAM (the TGP and the geometrizer's port write it too), always whole.
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+struct state_header { uint32_t magic, version, id, epoch, gen, zero; };
+static_assert(sizeof(state_header) == model2a::STATE_HEADER);
+
+const char *const PAGED_NAMES[] = { "tile ram", "char ram", "palette", "colour tables", "framebuffer a", "framebuffer b",
+	"texture ram 0", "texture ram 1", "luma ram" };
+
+template <class IO> void attos(IO &io, unsigned __int128 &t)   // (the scheduler's times, as two 64-bit halves)
+{
+	uint64_t lo = uint64_t(t), hi = uint64_t(t >> 64);
+	io.pod(lo);
+	io.pod(hi);
+	t = (unsigned __int128)hi << 64 | lo;
+}
+
+template <class IO, class E> void enum32(IO &io, E &e, int32_t last)   // (one of 0 to last: else the state's refused)
+{
+	int32_t v = int32_t(e);
+	io.pod(v);
+	if (io.check(v >= 0 && v <= last)) e = E(v);
+}
+
+} // namespace
+
+u8 *model2a::paged_base(int r)
+{
+	switch (r) {
+	case P_TILE: return reinterpret_cast<u8 *>(m_tiles.tile_ram.data());
+	case P_CHAR: return reinterpret_cast<u8 *>(m_tiles.char_ram.data());
+	case P_PAL: return reinterpret_cast<u8 *>(m_palram.data());
+	case P_XLAT: return reinterpret_cast<u8 *>(m_colorxlat.data());
+	case P_FB_A: return reinterpret_cast<u8 *>(m_fbvram_a.data());
+	case P_FB_B: return reinterpret_cast<u8 *>(m_fbvram_b.data());
+	case P_TEX0: return reinterpret_cast<u8 *>(m_tex0.data());
+	case P_TEX1: return reinterpret_cast<u8 *>(m_tex1.data());
+	default: return m_lumaram.data();
+	}
+}
+
+size_t model2a::paged_bytes(int r) const
+{
+	switch (r) {
+	case P_TILE: return m_tiles.tile_ram.size() * 2;
+	case P_CHAR: return m_tiles.char_ram.size() * 2;
+	case P_PAL: return m_palram.size() * 2;
+	case P_XLAT: return m_colorxlat.size() * 2;
+	case P_FB_A: return m_fbvram_a.size() * 2;
+	case P_FB_B: return m_fbvram_b.size() * 2;
+	case P_TEX0: return m_tex0.size() * 4;
+	case P_TEX1: return m_tex1.size() * 4;
+	default: return m_lumaram.size();
+	}
+}
+
+void model2a::setup_pages()
+{
+	for (int r = 0; r < PAGED; r++) m_page_gen[r].assign((paged_bytes(r) + PAGE - 1) / PAGE, 0);
+	std::random_device rd;
+	m_snap_id = rd() ^ uint32_t(uintptr_t(this));
+	m_snap_epoch++;
+}
+
+size_t model2a::fixed_state_size() const
+{
+	size_t n = STATE_HEADER + m_ram200.size() + m_workram.size() + m_bufferram.size() + m_cpuctl.size() +
+		m_m2comm_share.size() + m_backup.size();
+	for (int r = 0; r < PAGED; r++) n += paged_bytes(r);
+	return n;
+}
+
+// The state's small parts, after the memories
+template <class IO> void model2a::state(IO &io)
+{
+	io.section("i960");
+	m_cpu.state(io);
+	io.section("tgp");
+	m_tgp->cpu.state(io);
+	io.pod(m_tgp->prog); io.pod(m_tgp->ram0); io.pod(m_tgp->ram1);
+	io.pod(m_tgp->bank_reg); io.pod(m_tgp->sincos_base); io.pod(m_tgp->inv_base); io.pod(m_tgp->isqrt_base); io.pod(m_tgp->atan_base);
+	io.section("scheduler");
+	for (timer &t : m_timer) {
+		attos(io, t.expire); attos(io, t.start); attos(io, t.period);
+		io.pod(t.seq); io.pod(t.enabled); io.pod(t.param);
+	}
+	io.pod(m_timer_seq);
+	for (cpu_sched &c : m_sched) {   // (period, divshift, divisor: the clocks, set once)
+		attos(io, c.local);
+		io.pod(c.cycles); io.pod(c.suspend); io.pod(c.nextsuspend); io.pod(c.eat); io.pod(c.nexteat);
+	}
+	io.pod(m_order); io.pod(m_suspend_changes);
+	attos(io, m_base);
+	for (std::vector<int> &q : m_line_queue) io.vec(q);
+	io.pod(m_frame_number); io.pod(m_tgp_cycle_base);
+	io.section("fifos");
+	for (gen_fifo *f : { &m_fifo_in, &m_fifo_out }) {
+		io.deq(f->values); io.deq(f->extra);
+		io.pod(f->empty_triggered); io.pod(f->full_triggered);
+	}
+	io.section("board");
+	io.pod(m_intreq); io.pod(m_intena); io.pod(m_timervals); io.pod(m_timerorig); io.pod(m_timerrun);
+	io.pod(m_coproctl); io.pod(m_coprocnt); io.pod(m_geoctl); io.pod(m_geocnt); io.pod(m_geo_write_start);
+	io.pod(m_videocontrol); io.pod(m_framenum);
+	io.pod(m_render_test_mode); io.pod(m_render_mode); io.pod(m_render_unk);
+	{
+		int16_t xoffset, yoffset;
+		u8 zclip;
+		m_video->get_regs(xoffset, yoffset, zclip);
+		io.pod(m_video->m_geo_read_start_address); io.pod(xoffset); io.pod(yoffset); io.pod(zclip);
+		if constexpr (IO::loading) m_video->set_regs(xoffset, yoffset, zclip);
+	}
+	io.pod(m_in0); io.pod(m_in1); io.pod(m_in2); io.pod(m_sw);
+	io.pod(m_io_port); io.pod(m_io_config); io.pod(m_io_mode); io.pod(m_io_analog); io.pod(m_ctrlmode);
+	io.section("eeprom");
+	eeprom93c46 &e = m_eeprom;
+	io.pod(e.cells); io.pod(e.cs); io.pod(e.clk); io.pod(e.di);
+	enum32(io, e.state, eeprom93c46::WAIT_FOR_COMPLETION);
+	io.pod(e.locked); io.pod(e.bits); io.pod(e.cmd_addr); io.pod(e.shift); io.pod(e.address);
+	enum32(io, e.command, eeprom93c46::ERASEALL);
+	io.pod(e.completion); io.pod(e.cs_rise);
+	io.section("uart");
+	uart8251 &u = m_uart;
+	enum32(io, u.flags, uart8251::NEXT_COMMAND);
+	io.pod(u.status); io.pod(u.command); io.pod(u.mode); io.pod(u.tx_data); io.pod(u.br_factor); io.pod(u.delayed_tx_en);
+	io.pod(u.tx_bits_left); io.pod(u.tx_shift); io.pod(u.txc_count); io.pod(u.txc);
+	io.pod(m_link_fast); io.pod(m_link_mode_edge);
+	attos(io, m_link_t0);
+	io.pod(m_link_delivered); io.pod(m_link_in_step); io.pod(m_link_byte);
+	io.pod(m_m2comm_cn); io.pod(m_m2comm_fg);
+	if (random_fighters_on()) {   // (online: on on both sides or neither, from the host's blob)
+		io.section("random fighters");
+		random_state(io);
+	}
+	io.section("end");
+	if constexpr (IO::loading) io.check(state_sane());
+}
+
+// A loaded state's values that are used as an index, a count, a divisor, a shift or a time to run to: as the board
+// makes them (a state from another process, a watcher's snapshot from a match's host, may hold anything). The board's
+// own states always are; the checks are a few dozen comparisons a load
+bool model2a::state_sane() const
+{
+	bool seen[N_CPUS] = {};
+	for (const int c : m_order) {
+		if (c < 0 || c >= N_CPUS || seen[c]) return false;
+		seen[c] = true;
+	}
+	for (const std::vector<int> &q : m_line_queue) {
+		if (q.size() > 64) return false;
+		for (const int st : q) if (st != CLEAR_LINE && st != ASSERT_LINE) return false;
+	}
+	for (const gen_fifo *f : { &m_fifo_in, &m_fifo_out })
+		if (f->values.size() > 8 || f->extra.size() > 1024 || (!f->extra.empty() && f->values.size() < 8)) return false;
+	// the times: the scheduler runs each CPU up to the first timer, so none far from now (a frame is 17 ms; the
+	// longest a timer waits, the SCSP's, under a second), and the frame's own timer always set
+	const atime most = atime(8) * AS_PER_SEC;
+	if (m_base > (atime(1) << 100)) return false;
+	for (const timer &t : m_timer)   // (a period a one-shot's 0, else the SCSP's or the sound update's: never under a microsecond,
+		// or the timer fires for ever without the CPUs running; found by fuzzing)
+		if (t.enabled && (t.expire > m_base + most || t.period > most || (t.period && t.period < AS_PER_SEC / 1000000))) return false;
+	if (!m_timer[T_VBLANK_START].enabled) return false;
+	for (const cpu_sched &c : m_sched)   // (and each CPU's time its whole cycles, as it only ever moves: else a slice short of
+		// a cycle can't be run and the scheduler goes round for ever; found by fuzzing)
+		if (c.local > m_base + most || c.local + most < m_base || c.local != atime(c.cycles) * c.period) return false;
+	const eeprom93c46 &e = m_eeprom;
+	if (e.address >= std::size(e.cells) || (e.cs | e.clk | e.di) & ~1 || e.bits < 0 || e.bits > 0x10000) return false;
+	const uart8251 &u = m_uart;
+	if ((u.br_factor != 1 && u.br_factor != 16 && u.br_factor != 64) || u.txc_count < 0 || u.txc_count >= u.br_factor ||
+	    u.tx_bits_left < 0 || u.tx_bits_left > 10 || (u.txc & ~1))
+		return false;
+	return true;
+}
+
+void model2a::save_state(std::vector<uint8_t> &out, std::vector<m2::StateSection> *sections)
+{
+	render_wait();   // (a picture being drawn alongside may have taken the 3D's RAMs back for a moment)
+	if (sections) sections->clear();
+	const size_t fixed = fixed_state_size();
+	state_header h{};
+	if (out.size() >= fixed) memcpy(&h, out.data(), sizeof h);
+	const bool since = out.size() >= fixed && h.magic == STATE_MAGIC && h.version == STATE_VERSION && h.id == m_snap_id && h.epoch == m_snap_epoch;
+	const uint32_t prev = since ? h.gen : 0;
+	out.resize(fixed);   // (no allocation once the buffer has had a state)
+	h = { STATE_MAGIC, STATE_VERSION, m_snap_id, m_snap_epoch, m_snap_gen, 0 };
+	memcpy(out.data(), &h, sizeof h);
+	size_t at = STATE_HEADER;
+	auto whole = [&](const char *name, const void *src, size_t n) {
+		if (sections) sections->push_back({ name, at });
+		memcpy(out.data() + at, src, n);
+		at += n;
+	};
+	whole("ram 200000", m_ram200.data(), m_ram200.size());
+	whole("work ram", m_workram.data(), m_workram.size());
+	whole("buffer ram", m_bufferram.data(), m_bufferram.size());
+	whole("cpu control", m_cpuctl.data(), m_cpuctl.size());
+	whole("m2comm", m_m2comm_share.data(), m_m2comm_share.size());
+	whole("backup ram", m_backup.data(), m_backup.size());
+	for (int r = 0; r < PAGED; r++) {
+		const u8 *base = paged_base(r);
+		const size_t bytes = paged_bytes(r);
+		const std::vector<uint32_t> &gen = m_page_gen[r];
+		if (sections) sections->push_back({ PAGED_NAMES[r], at });
+		if (!since) memcpy(out.data() + at, base, bytes);
+		else
+			for (size_t q = 0; q < gen.size(); q++)
+				if (gen[q] > prev) memcpy(out.data() + at + q * PAGE, base + q * PAGE, std::min(PAGE, bytes - q * PAGE));
+		at += bytes;
+	}
+	m2::StateWriter w(out, sections, true);
+	state(w);
+	// (the geometrizer's and rasterizer's state, the picture's alone, kept by the board under this save, for a load of it:
+	// model2_video::keep_geo. Only where there are pictures)
+	if (m_draw_3d || m_video->smooth()) m_video->keep_geo(uint64_t(m_snap_epoch) << 32 | m_snap_gen);
+	m_snap_gen++;   // (writes from now on are after this save)
+}
+
+bool model2a::load_state(const uint8_t *p, size_t n)
+{
+	const size_t fixed = fixed_state_size();
+	state_header h{};
+	if (n < fixed) return false;
+	memcpy(&h, p, sizeof h);
+	if (h.magic != STATE_MAGIC || h.version != STATE_VERSION) return false;
+	render_wait();
+	keep_2d();   // (a picture of the frame now still held keeps the 2D it was drawn from)
+	// a state this board saved since its last reset: only the pages written since it was saved differ
+	const bool since = h.id == m_snap_id && h.epoch == m_snap_epoch;
+	size_t at = STATE_HEADER;
+	auto whole = [&](void *dst, size_t m) { memcpy(dst, p + at, m); at += m; };
+	whole(m_ram200.data(), m_ram200.size());
+	whole(m_workram.data(), m_workram.size());
+	whole(m_bufferram.data(), m_bufferram.size());
+	whole(m_cpuctl.data(), m_cpuctl.size());
+	whole(m_m2comm_share.data(), m_m2comm_share.size());
+	whole(m_backup.data(), m_backup.size());
+	for (int r = 0; r < PAGED; r++) {
+		u8 *base = paged_base(r);
+		const size_t bytes = paged_bytes(r);
+		std::vector<uint32_t> &gen = m_page_gen[r];
+		bool changed = false;
+		for (size_t q = 0; q < gen.size(); q++) {
+			const size_t len = std::min(PAGE, bytes - q * PAGE);
+			u8 *dst = base + q * PAGE;
+			const uint8_t *src = p + at + q * PAGE;
+			if (since ? gen[q] <= h.gen : !memcmp(dst, src, len)) continue;
+			memcpy(dst, src, len);
+			gen[q] = m_snap_gen;   // (changed now: the next save into any buffer copies it)
+			changed = true;
+			if (r == P_TILE || r == P_CHAR) m_tiles.restored(r == P_TILE, offs_t(q * PAGE / 2), len / 2);
+		}
+		at += bytes;
+		if (!changed) continue;
+		// what follows from them: the pens, the GPU's copies of the 3D's RAMs
+		if (r == P_PAL || r == P_XLAT) m_palette_dirty = true;
+		if (r == P_XLAT) note_gpu_ram(RAM_XLAT);
+		if (r == P_TEX0) note_gpu_ram(RAM_TEX0);
+		if (r == P_TEX1) note_gpu_ram(RAM_TEX1);
+		if (r == P_LUMA) note_gpu_ram(RAM_LUMA);
+	}
+	m2::StateReader rd(p + fixed, n - fixed);
+	state(rd);
+	m_head = -1;
+	// the geometrizer and rasterizer as they were at the save (kept by this board), not as the frames since left them
+	if (since) m_video->restore_geo(uint64_t(h.epoch) << 32 | h.gen);
+	// smooth motion's record of the 3D's RAMs changing: the frames from the one restored on are to run again
+	if (!m_ram_log.empty()) {
+		auto it = m_ram_log.begin();
+		while (it != m_ram_log.end() && it->frame < m_frame_number) ++it;
+		m_ram_log.erase(it, m_ram_log.end());
+	}
+	// smooth motion's backdrop: the camera's heading and pitch the next frame scrolls by, from the RAM restored (they
+	// were the last frame run's: after a rollback, a frame of the timeline taken back's, the backdrop's place for the
+	// first frame run again wrong), and the frames from the one restored on recorded again
+	m_next_heading = u16(m_workram[0x3012] | m_workram[0x3013] << 8);
+	m_next_pitch = int16_t(m_workram[0x3010] | m_workram[0x3011] << 8);
+	for (auto &in : m_scroll_in) if (in.frame >= int64_t(m_frame_number)) in = scroll_input{};
+	for (auto &sm : m_scroll_hist) if (sm.frame >= int64_t(m_frame_number)) sm = scroll_sample{};
+	return rd.done();
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -846,6 +1214,7 @@ void model2a::timeslice()
 		for (int k = 0; k < N_CPUS; k++) {
 			const int id = m_order[k];
 			cpu_sched &c = m_sched[id];
+			if (m_sound_only && id != CPU_68K) { c.local = std::max(c.local, target); continue; }   // (a sound board alone)
 			if (!(c.suspend == 0 || c.eat) || target < c.local) continue;
 			const atime delta = target - c.local;
 			if (delta < c.period) continue;
@@ -907,7 +1276,11 @@ void model2a::timer_fired(int id)
 	if (id >= T_SCSP0 && id < int(T_SCSP0) + int(scsp_device::N_TIMERS)) { m_scsp->timer_fired(id - T_SCSP0); return; }
 	switch (id) {
 	case T_SOUND_UPDATE: sound_update_tick(); break;
-	case T_UART: if (m_link_fast) link_event(); else uart_clock_tick(); break;
+	case T_UART:
+		if (m_sound_only) snd_link_byte();
+		else if (m_link_fast) link_event();
+		else uart_clock_tick();
+		break;
 	case T_VBLANK_START: {   // screen_vblank(1)
 		timer_adjust(T_VBLANK_START, atime(CYCLES_PER_FRAME) * m_sched[CPU_I960].period);
 		timer_adjust(T_VBLANK_END, atime(VBLANK_CYCLES) * m_sched[CPU_I960].period);
@@ -984,16 +1357,21 @@ void model2a::run_frame()
 		m_ram_log.erase(m_ram_log.begin(), it);
 	}
 	keep_2d();
-	const u8 arcade_switches = m_sw;
-	if (m_debug_mode) {
+	// (Cheats' random fighters at the select: a random player's controls let go, its cursor and pick pressed for it
+	// (random_fighter.cpp's select_inputs), this frame's only: the inputs as given after it)
+	const u8 in_were[2] = { m_in1, m_in2 }, sw_was = m_sw;
+	if (m_random) random_select_inputs();
+	if (m_debug_mode) {   // (Arcade settings > Debug mode: the secret code's flag, and switch 1 on, this frame's only)
 		write_dword(0x508000, read_dword(0x508000) | 0x4000);
-		m_sw &= u8(~1);
+		m_sw = u8(m_sw & ~1);
 	}
 	while (m_frame_number == f) timeslice();
-	if (m_debug_mode) m_sw = arcade_switches;
+	m_in1 = in_were[0]; m_in2 = in_were[1]; m_sw = sw_was;
 	take_audio();
 	m_scroll_hist[f % SCROLL_HIST] = { int64_t(f), m_tiles.tile_r(0x5002), m_tiles.tile_r(0x5006) };   // (smooth motion's backdrop)
 	record_scroll_input(f);
+	if (m_random) random_frame();   // (Cheats' random fighters: random_fighter.cpp)
+	if (m_random || !m_rank_names.empty()) ranking_frame();   // (their names in the ranking: drawing only)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1428,7 +1806,7 @@ void model2a::dev_write(u32 a, u32 data, u32 mem_mask)
 	const u32 t = a & ~0x110000u;
 	if (t >= 0x01000000 && t < 0x01010000) {
 		const offs_t o = (t - 0x01000000) >> 1;
-		write16_halves(data, mem_mask, [&](int h, u16 d, u16 m) { m_tiles.tile_w(o + h, d, m); });
+		write16_halves(data, mem_mask, [&](int h, u16 d, u16 m) { touch(P_TILE, ((o + h) & 0x7fff) * 2); m_tiles.tile_w(o + h, d, m); });
 		return;
 	}
 	if ((a & ~0x100000u) == 0x01020000 || (a & ~0x100000u) == 0x01070000) return;   // nopw
@@ -1437,7 +1815,7 @@ void model2a::dev_write(u32 a, u32 data, u32 mem_mask)
 	const u32 c = a & ~0x100000u;
 	if (c >= 0x01080000 && c < 0x01100000) {
 		const offs_t o = (c - 0x01080000) >> 1;
-		write16_halves(data, mem_mask, [&](int h, u16 d, u16 m) { m_tiles.char_w(o + h, d, m); });
+		write16_halves(data, mem_mask, [&](int h, u16 d, u16 m) { touch(P_CHAR, ((o + h) & 0x3ffff) * 2); m_tiles.char_w(o + h, d, m); });
 		return;
 	}
 	if (a >= 0x01800000 && a < 0x01804000) {
@@ -1453,6 +1831,7 @@ void model2a::dev_write(u32 a, u32 data, u32 mem_mask)
 			const u16 v = (m_colorxlat[offset] & ~m) | (d & m);
 			if (v == m_colorxlat[offset]) return;   // (the same value: nothing to draw again)
 			before_3d_ram_change(RAM_XLAT, offset, m_colorxlat[offset], v);
+			touch(P_XLAT, offset * 2);
 			m_colorxlat[offset] = v;
 			if ((offset & 0xff) == 0x80 / 2) m_palette_dirty = true;
 		});
@@ -1484,12 +1863,12 @@ void model2a::dev_write(u32 a, u32 data, u32 mem_mask)
 	}
 	if (a >= 0x11600000 && a < 0x11680000) {
 		const offs_t o = (a - 0x11600000) >> 1;
-		write16_halves(data, mem_mask, [&](int h, u16 d, u16 m) { m_fbvram_a[o + h] = (m_fbvram_a[o + h] & ~m) | (d & m); });
+		write16_halves(data, mem_mask, [&](int h, u16 d, u16 m) { touch(P_FB_A, (o + h) * 2); m_fbvram_a[o + h] = (m_fbvram_a[o + h] & ~m) | (d & m); });
 		return;
 	}
 	if (a >= 0x11680000 && a < 0x11700000) {
 		const offs_t o = (a - 0x11680000) >> 1;
-		write16_halves(data, mem_mask, [&](int h, u16 d, u16 m) { m_fbvram_b[o + h] = (m_fbvram_b[o + h] & ~m) | (d & m); });
+		write16_halves(data, mem_mask, [&](int h, u16 d, u16 m) { touch(P_FB_B, (o + h) * 2); m_fbvram_b[o + h] = (m_fbvram_b[o + h] & ~m) | (d & m); });
 		return;
 	}
 	if (a >= 0x12000000 && a < 0x12800000) {   // tex0_w / tex1_w: 16 bits per dword written
@@ -1500,6 +1879,7 @@ void model2a::dev_write(u32 a, u32 data, u32 mem_mask)
 		const u32 v = (offset & 1) == 0 ? (t & 0xffff0000) | (data & 0xffff) : (t & 0x0000ffff) | ((data & 0xffff) << 16);
 		if (v == t) return;   // (the same value: nothing changes, and a picture being drawn may be reading it)
 		before_3d_ram_change(a < 0x12400000 ? RAM_TEX0 : RAM_TEX1, offset >> 1, t, v);   // (the 3D's colours: model2_video::defer_drawing)
+		touch(a < 0x12400000 ? P_TEX0 : P_TEX1, (offset >> 1) * 4);
 		t = v;
 		return;
 	}
@@ -1509,6 +1889,7 @@ void model2a::dev_write(u32 a, u32 data, u32 mem_mask)
 		u8 &l = m_lumaram[(a - 0x12800000) >> 2];
 		if (u8(data) == l) return;   // (as above)
 		before_3d_ram_change(RAM_LUMA, (a - 0x12800000) >> 2, l, u8(data));
+		touch(P_LUMA, (a - 0x12800000) >> 2);
 		l = u8(data);
 		return;
 	}
@@ -1585,6 +1966,7 @@ void model2a::palette_w(offs_t offset, u16 data, u16 mem_mask)
 	const u16 v = (m_palram[offset] & ~mem_mask) | (data & mem_mask);
 	if (v == m_palram[offset]) return;   // (the same value: the pen is as it was; a picture being drawn may be reading it)
 	if (offset >= 0x1000) before_3d_ram_change(RAM_PAL, offset, m_palram[offset], v);   // (the polygons' colours)
+	touch(P_PAL, offset * 2);
 	m_palram[offset] = v;
 	set_pen(int(offset));
 }
@@ -1858,6 +2240,7 @@ void model2a::redraw_into(const picture_desc &pic, u32 *out, size_t stride)
 	const int s = m_scale, e = m_ext, w = WIDTH + 2 * e;
 	frame_2d &st = *pic.state;
 	if (!live) swap_2d(st);
+	freecam_sky_move();
 	draw_2d(pic.polygons, false);
 	m_2d_key[0] = ~0ull;
 	const u32 pen0 = m_pens[0];
@@ -1875,6 +2258,7 @@ void model2a::redraw_into(const picture_desc &pic, u32 *out, size_t stride)
 	}
 	int bdx = 0, bdy = 0;
 	bd_pixels(pic.bd_mode, pic.bd_h, pic.bd_v, bdx, bdy);
+	bdx += m_fc_fx; bdy += m_fc_fy;   // (the free camera's: the rest of its move of the backdrop)
 	compose(out, stride, layer3d, x0, x1, smooth, pen0, bdx, bdy);
 	if (x0) {   // (the sides go by the frame's 2D)
 		if (!live) swap_2d(st);
@@ -1888,7 +2272,9 @@ void model2a::draw_picture(u32 *out, size_t stride, bool polygons, bool async, f
 	const int s = m_scale, e = m_ext, w = WIDTH + 2 * e;
 	// smooth motion: the 2D drawn once a game frame, its in-between pictures reusing it
 	const bool smoothly = alpha >= 0 && polygons && m_video->smooth() && !m_video->shows_framebuffer();
-	const uint64_t key[] = { m_frame_number, uint64_t(s), uint64_t(e), uint64_t(m_backdrop_smooth), uint64_t(parts != nullptr), uint64_t(m_hud_hidden) };
+	freecam_sky_move();
+	const uint64_t key[] = { m_frame_number, uint64_t(s), uint64_t(e), uint64_t(m_backdrop_smooth), uint64_t(parts != nullptr), uint64_t(m_hud_hidden),
+		uint64_t(uint32_t(m_fc_dx)) << 32 | uint32_t(m_fc_dy) | uint64_t(m_video->freecam_on()) << 31 };
 	if (!smoothly || memcmp(key, m_2d_key, sizeof key)) {
 		draw_2d(polygons, parts != nullptr);
 		memcpy(m_2d_key, key, sizeof key);
@@ -1903,6 +2289,8 @@ void model2a::draw_picture(u32 *out, size_t stride, bool polygons, bool async, f
 	const bitmap_rgb32 *smooth3d = nullptr;
 	int smooth_pic = -1, bdx = 0, bdy = 0;
 	if (smoothly) smooth_pic = m_video->smooth_layer(m_frame_number - 1, alpha, smooth3d);
+	else if (polygons && !framebuffer && m_video->freecam_on() && m_video->smooth())   // (the free camera's: every picture set up again from its list)
+		smooth_pic = m_video->smooth_layer(m_frame_number - 1, 1.0f, smooth3d);
 	// (with the lists kept, the host's: the backdrop at its unrounded place for the moment)
 	int bd_mode = 0;
 	double bd_h = 0, bd_v = 0;
@@ -1910,6 +2298,7 @@ void model2a::draw_picture(u32 *out, size_t stride, bool polygons, bool async, f
 		bd_mode = backdrop_move(double(m_frame_number) - 2 + (smoothly ? alpha : 1.0), bd_h, bd_v);
 		bd_pixels(bd_mode, bd_h, bd_v, bdx, bdy);
 	}
+	bdx += m_fc_fx; bdy += m_fc_fy;   // (the free camera's: the rest of its move of the backdrop)
 	// what's needed to draw this picture again (redraw)
 	if (m_video->smooth()) {
 		auto pic = std::make_shared<picture_desc>();
@@ -2104,31 +2493,41 @@ void model2a::draw_2d(bool polygons, bool parts)
 	m_tiles.update(m_pens.data());
 	// the 2D at the arcade's resolution, its column 0 at e; in a wide frame the backdrop's maps
 	// (2 and 3) carry on to the sides, from the stage's panorama where it's known
-	const segas24_tile::panorama *pan = wide ? find_panorama() : nullptr;
+	const bool fc = polygons && m_video->freecam_on() && freecam_scene();   // (the free camera: no HUD, the backdrop moved)
+	const segas24_tile::panorama *pan = wide || fc ? find_panorama() : nullptr;
 	// the three bitmaps at once, each on a thread (the tiles' planes are only read)
+	const bool hud_off = (m_hud_hidden && game_mode() == 9) || fc;   // (Display > HUD Off, in a fight: maps 0 and 1 not drawn over the 3D)
 	m_tiles.m_ox = e;
 	parallel_tasks(3, [&](int task) {
 		const rectangle all(0, w - 1, 0, HEIGHT - 1);
 		if (task == 0) {
 			m_sys24.fill(0, all);
 			for (int layer = 3; layer >= 2; layer--) {
+				if (fc && m_tiles.can_shift(layer << 1)) { m_tiles.draw_shifted(m_sys24, layer << 1, segas24_tile::DRAW_OPAQUE, wide ? e : 0, pan, m_fc_dx, m_fc_dy); continue; }
 				m_tiles.draw(m_sys24, clip, layer << 1, 0, segas24_tile::DRAW_OPAQUE);
 				if (wide) m_tiles.draw_sides(m_sys24, layer << 1, segas24_tile::DRAW_OPAQUE, e, pan);
 			}
 		} else if (task == 1) {
 			m_sys24_mid.fill(0, all);
-			for (int layer = 1; layer >= 0; layer--)
+			for (int layer = 1; layer >= 0 && !fc; layer--)
 				m_tiles.draw(m_sys24_mid, clip, layer << 1, 0, 0);
 		} else {
 			m_sys24_top.fill(0, all);
-			const int lowest = m_hud_hidden && game_mode() == 9 ? 2 : 0;
-			for (int layer = 3; layer >= lowest; layer--) {
+			for (int layer = 3; layer >= (hud_off ? 2 : 0); layer--) {
+				if (fc && m_tiles.can_shift(layer << 1)) { m_tiles.draw_shifted(m_sys24_top, (layer << 1) | 1, 0, wide ? e : 0, pan, m_fc_dx, m_fc_dy); continue; }
 				m_tiles.draw(m_sys24_top, clip, (layer << 1) | 1, 0, 0);
 				if (wide && layer >= 2) m_tiles.draw_sides(m_sys24_top, (layer << 1) | 1, 0, e, pan);
 			}
 		}
 	});
 	m_tiles.m_ox = 0;
+	{   // A random fighter's name in its own arcade HUD, without network labels or flags.
+		std::lock_guard<std::mutex> lk(m_hud_mx);
+		if (!hud_off && (!m_random_hud[0].empty() || !m_random_hud[1].empty())) {
+			int flag_at[2][2] = {{-1, -1}, {-1, -1}};
+			m2hud::draw(m_tiles, m_sys24_top, e, m_random_hud, nullptr, flag_at);
+		}
+	}
 	const bool smooth = m_backdrop_smooth && wide && !(polygons && m_video->shows_framebuffer());
 	if (smooth) backdrop_smooth(w, !parts);
 	m_2d_wide = wide;
@@ -2276,7 +2675,7 @@ void model2a::edge_smooth(u32 *px, size_t stride, const bitmap_rgb32 *layer3d, i
 	const int va = r0, vb = r1;   // (in parts, px's rows outside these are someone else's: nothing in 3D there)
 	r0 = std::max(r0, 1); r1 = std::min(r1, H - 1);
 	if (r1 <= r0 || X1 - X0 < 3) return;
-	static const std::vector<u32> none(size_t(8 * 1024 * 3), 0);   // a row of nothing (up to 8x of 32:9)
+	static const std::vector<u32> none(size_t(8 * 4096), 0);   // a row of nothing (up to 8x of 80:9: 8 x 3,306)
 	auto row = [&](int y) -> const u32 * { return !parts || (y >= va && y < vb) ? px + size_t(y) * stride : none.data(); };
 	auto drawn = [&](int x, int y) { return parts ? row(y)[x] != 0 : layer3d->pix(y, x) != 0; };
 	auto colour = [&](int x, int y) -> u32 {   // (beside the 3D: the picture beneath, by the one function either way)
@@ -2596,7 +2995,7 @@ void model2a::set_render_scale(int scale)
 void model2a::set_aspect(float aspect)
 {
 	render_wait();
-	m_aspect = std::clamp(aspect, 4.0f / 3.0f, 32.0f / 9.0f);
+	m_aspect = std::clamp(aspect, 4.0f / 3.0f, 80.0f / 9.0f);
 	// 496 x 384 fills a 4:3 tube: a picture `aspect` wide is 384 * aspect of the tube's square
 	// pixels, 372 * aspect of the arcade's
 	const float width = m_aspect * WIDTH * 3.0f / 4.0f;
@@ -2746,6 +3145,61 @@ void model2a::resize_screen()
 
 // A fight's screens (the attract's demos, the intros, knockouts and replays too) have a stage's
 // backdrop up: tile map 2's control register set. It's 0 on the title, select and versus screens.
+void model2a::freecam_fighters()
+{
+	constexpr u32 RECORDS = 0x0200620c, MODELS = 0x020e0004;   // (random_fighter.cpp's: the fighters' records, the models' table)
+	auto rd = [&](u32 a) -> u32 {
+		const std::vector<u8> &r = a >= 0x02000000 ? m_roms.regions[romset::MAIN_DATA] : m_roms.regions[romset::MAINCPU];
+		const u32 o = a >= 0x02000000 ? a - 0x02000000 : a;
+		if (size_t(o) + 4 > r.size()) return 0;
+		u32 v; memcpy(&v, &r[o], 4); return v;
+	};
+	std::vector<u32> obas[2];
+	for (int pl = 0; pl < 2; pl++) {
+		u32 b;
+		memcpy(&b, &m_workram[0x804 + 4 * pl], 4);
+		if (b < 0x500000 || b - 0x500000 + 0x200 >= m_workram.size()) continue;
+		const int f = m_workram[b - 0x500000 + 0x1b0];
+		if (f >= 26) continue;
+		const u32 rec = rd(RECORDS + 4 * u32(f));
+		for (u32 o : { 0u, 0x34u, 0x44u }) {
+			const u32 q = rd(rec + o);
+			if (!q) continue;
+			for (u32 s = 0; s < 16; s++) {
+				const u32 mdl = rd(q + 4 * s);
+				if (!mdl || mdl >= 0x2000) continue;
+				if (const u32 oba = rd(MODELS + 16 * mdl + 8)) obas[pl].push_back(oba);
+			}
+		}
+	}
+	if (obas[0] != m_video->m_fc_fighters[0] || obas[1] != m_video->m_fc_fighters[1]) { render_wait(); m_video->m_fc_fighters[0] = std::move(obas[0]); m_video->m_fc_fighters[1] = std::move(obas[1]); }
+}
+
+bool model2a::freecam_scene() const
+{
+	const u16 bd = m_tiles.tile_r(0x5006);
+	return bd != 0 && !(bd & 0x8000);
+}
+
+// The free camera's backdrop move: its yaw and pitch against the game's camera, at the backdrop's own rate (the game
+// scrolls it by its camera's heading and pitch / 16, of 65536 a turn: 4096 pixels a turn, measured against the camera's
+// yaw over a fight's pans: 11.4 a degree), in whole arcade pixels (m_fc_dx, m_fc_dy: the layers drawn moved) and the
+// rest in the render scale's pixels (m_fc_fx, m_fc_fy: added to the backdrop's smooth move as it's put together), so it
+// moves smoothly, not a pixel at a time
+void model2a::freecam_sky_move()
+{
+	m_fc_dx = m_fc_dy = m_fc_fx = m_fc_fy = 0;
+	m_video->m_fc_scene = freecam_scene();
+	double yaw, pitch;
+	if (!m_video->freecam_on() || !freecam_scene() || !m_video->freecam_sky(yaw, pitch)) return;
+	constexpr double PX_PER_DEGREE = 4096.0 / 360;
+	const double x = FC_SKY_SX * yaw * PX_PER_DEGREE, y = FC_SKY_SY * pitch * PX_PER_DEGREE;
+	m_fc_dx = int(std::floor(x));
+	m_fc_dy = int(std::floor(y));
+	m_fc_fx = int(std::lround((x - m_fc_dx) * m_scale));
+	m_fc_fy = int(std::lround((y - m_fc_dy) * m_scale));
+}
+
 bool model2a::wide_frame() const
 {
 	const u16 bd = m_tiles.tile_r(0x5006);
@@ -3220,6 +3674,34 @@ void model2a::take_audio()
 }
 
 void model2a::uart_txd(int state) { m_scsp->midi_in(state); }
+
+// A sound board alone (set_sound_only): the bytes it's given reach the SCSP's MIDI input a MIDI byte's time apart
+// (320 us), each at its own moment, on T_UART (no UART runs here), as the byte link delivers them on the game's
+// board. (They were taken only as a slice of the 68000's time began, so always at the instant another timer fired,
+// mostly the SCSP's timer A, the sound driver's tick. With the timers' new period (8ccab24) their interrupts met so
+// that the driver read the empty MIDI input thousands of times (3,007 in 52 s against 2), the last byte again each
+// time: its commands garbled, a match's voices, announcer and effects lost or cut short, sometimes its music)
+void model2a::sound_bytes(const uint8_t *b, size_t n)
+{
+	if (!n) return;
+	const bool idle = m_snd_queue.empty();
+	m_snd_queue.insert(m_snd_queue.end(), b, b + n);
+	if (m_sound_only && idle && !m_timer[T_UART].enabled) {
+		const atime now = time();
+		timer_adjust(T_UART, m_snd_next > now ? m_snd_next - now : 0);
+	}
+}
+
+void model2a::snd_link_byte()
+{
+	if (m_snd_queue.empty()) { timer_disable(T_UART); return; }
+	m_scsp->midi_in_byte(m_snd_queue.front());
+	m_snd_queue.pop_front();
+	const atime gap = AS_PER_SEC / 1000000 * 320;
+	m_snd_next = time() + gap;
+	if (m_snd_queue.empty()) timer_disable(T_UART);
+	else timer_adjust(T_UART, gap);
+}
 
 uint64_t model2a::snd_cycles() const
 {

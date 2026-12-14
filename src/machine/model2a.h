@@ -27,12 +27,17 @@
 #include "model2_video.h"
 #include "parallel.h"
 #include "scsp.h"
+#include "state_io.h"
 #include "../../third_party/mame/m68000/m68000.h"
+#include "hud_names.h"
 #include <array>
 #include <functional>
 #include <deque>
 #include <map>
 #include <vector>
+#include <mutex>
+
+class random_fighters;
 
 class model2a : public mame_bus32
 {
@@ -49,10 +54,36 @@ public:
 	static constexpr uint64_t VBLANK_CYCLES = CYCLES_PER_LINE * (LINES - VBLANK_LINE);
 	static constexpr int WIDTH = 496, HEIGHT = 384;
 
-	explicit model2a(romset::result &&roms);
+	explicit model2a(romset::result &&roms, bool recompile = true);   // (recompile false: a sound board alone, set_sound_only, never runs the i960)
 	~model2a() override;
 
 	void reset();
+	// A cold start: every RAM as a board just switched on has it (zeros, backup RAM 0xff, the EEPROM's cells
+	// 0xffff), the CPUs' registers and the board's cleared, nothing kept from a run before (reset() keeps work
+	// RAM, the tile and texture RAMs, backup RAM and more, and the CPUs' resets leave some registers). Then
+	// reset(). Netplay's start: two boards that ran differently before start the same.
+	void power_on();
+
+	// Save states (state_io.h): everything the game's run depends on, the i960's and the TGP's state, the
+	// scheduler (its timers, the CPUs' clocks, the input lines' queues), the FIFOs, the board's registers and
+	// all its RAMs (about 7 MB). Not the sound board: a state is whole only with it held (set_sound(false)) and
+	// the byte link (set_byte_link(true)), as in a match, where nothing the sound board does reaches this
+	// board. Nor the 3D's own state (its matrices, lists, pictures): the picture's alone, and it goes by the
+	// widescreen setting (the game never reads it back; polygon_count_reads() says if it did). save_state
+	// reuses the buffer's memory; sections, if given, are filled with where each part starts. load_state
+	// restores one this build saved, and false (the board then half restored: reset it) if it isn't one.
+	// Between frames only (after run_frame()).
+	void save_state(std::vector<uint8_t> &out, std::vector<m2::StateSection> *sections = nullptr);
+	bool load_state(const uint8_t *p, size_t n);
+	size_t fixed_state_size() const;   // (the memories' part, and its header: a state's least)
+	static constexpr uint32_t STATE_MAGIC = 0x53324656, STATE_VERSION = 1;   // "VF2S"
+	// The state's first bytes are for this board's saves alone (which board, since which reset, which save): two
+	// boards in the same state have the same bytes after them, and only those are compared or hashed
+	static constexpr size_t STATE_HEADER = 24;
+	uint64_t polygon_count_reads() const { return m_video->m_polygon_count_reads; }
+	// A hash of the ROMs' contents as loaded, before any patch (the handshake's: both players need the same)
+	uint64_t rom_hash() const { return m_rom_hash; }
+
 	// Runs to the end of the next vblank, where MAME draws the screen. MAME's screen starts at
 	// the top of vblank: vblank N begins at cycle (N + 1) * CYCLES_PER_FRAME, and frame N (as
 	// MAME's frame_number counts) is drawn when it ends, VBLANK_CYCLES later.
@@ -174,7 +205,7 @@ public:
 	// 1 is MAME's picture, exactly.
 	void set_render_scale(int scale);
 	int render_scale() const { return m_scale; }
-	// Widescreen: the picture `aspect` wide (width / height, 4:3 to 32:9; the arcade's 496 x 384
+	// Widescreen: the picture `aspect` wide (width / height, 4:3 to 80:9; the arcade's 496 x 384
 	// fill a 4:3 tube, so its pixels are a little wide). Columns are added on each side
 	// (side_columns()), the arcade's picture in the middle. In a fight (wide_frame()) the 3D sees
 	// further to the sides (the same vertical view), the stage's backdrop panorama goes on and the
@@ -264,14 +295,16 @@ public:
 	void observe_energy_store(uint32_t a,uint32_t value,unsigned bytes);
 	int fight_energy_limit() const; // Read-only ceiling of the configured 1P/VS energy.
 	bool set_assignment(game_assignment a, int v);
+	// Rounds to win (vs player) set in a copy of the backup RAM (backup_ram()'s), its CRC with it, the board's own
+	// untouched: an online match's start blob (every match first to 3, whatever the host plays offline). False when
+	// the copy has no settings yet or already has it.
+	static bool set_vs_rounds_in(std::vector<u8> &backup, int rounds);
 	// The ring's width (1300-1600) whatever the difficulty, or 0 for the arcade's (by difficulty:
 	// 1600 on EASY down to 1300 on HARDEST, the test mode's STAGE WIDTH). Written into the
 	// settings (the game takes it from there as it starts); false when there are none yet.
 	bool set_ring_width(int width);
 	static constexpr int VS_LAST_STAGE = 10;
 	void select_vs_stage(int stage);
-	void fight_cheats(int infinite, bool one_hit, bool no_time, int ring, int bird);
-	void set_debug_mode(bool on) { m_debug_mode = on; }
 	// Blanks the FREE PLAY notices (the attract's, bottom left, and the fight's FREEPLAY, top
 	// right between PUSH START BUTTON): for the PC way of playing, always free play. Checked
 	// against the data ROM; returns how many it found.
@@ -279,10 +312,28 @@ public:
 	void show_free_play_text();   // (puts back what hide_free_play_text changed: the arcade way)
 	// The game's mode (0x50002b): 0x11 in its test mode, 3 in the attract, 9 in a fight
 	u8 game_mode() const { return m_workram[0x2b]; }
-	void set_hud_hidden(bool hide) { m_hud_hidden = hide; }
 	// The stage backdrop above 1x: softened and smoothly enlarged, or its pixels as blocks (the
 	// arcade's, enlarged). Only in a fight (wide_frame()); the rest of the 2D stays sharp.
 	void set_backdrop_filter(bool smooth) { m_backdrop_smooth = smooth; }
+	// Display > HUD Off: in a fight (game_mode() 9) the 2D over the 3D of tile maps 0 and 1, the HUD's (the energy bars,
+	// the timer, the names, the rounds won, the round calls' text), isn't drawn, nor the names put in it; the backdrop's
+	// maps (2, 3) are, their tiles over the 3D too. The picture only: what's drawn never reaches the board's state
+	void set_hud_hidden(bool hidden) { m_hud_hidden = hidden; }
+	// The free camera (model2_video's freecam_*: the picture only, never the board's state): on, the 3D of a stage's
+	// scene (its backdrop up: a fight, the attract's) seen from it, the 2D of maps 0 and 1 (the HUD) not drawn and
+	// the backdrop (maps 2 and 3) moved by its yaw and pitch against the game's camera (from the stage's panorama where
+	// it's known), fading to the backdrop's edge colour past what it holds. Elsewhere the game's own picture.
+	void set_freecam(bool on) { render_wait(); if (on) m_video->freecam_start(); else m_video->freecam_stop(); }
+	bool freecam() const { return m_video->freecam_on(); }
+	void freecam_reset() { render_wait(); m_video->freecam_reset(); }
+	void freecam_fly(float fwd, float right, float up, float yaw, float pitch) { render_wait(); m_video->freecam_fly(fwd, right, up, yaw, pitch); }
+	float freecam_unit() const { return m_video->freecam_unit(); }
+	bool freecam_scene() const;   // a stage's scene is up (its backdrop): the free camera's
+	// (tests: a free camera's path, the host's) the fighters' models now, by their polygon ROM addresses, into the
+	// video's m_fc_pilot's reach (m_fc_fighters): each side's fighter's record (its number in its block, +1b0), its 16
+	// parts near and far. The board is only read
+	void freecam_fighters();
+	void set_freecam_pilot(std::function<void(model2_video::freecam_pilot_state &)> f) { render_wait(); m_video->m_fc_pilot = std::move(f); }
 	bool backdrop_filter() const { return m_backdrop_smooth; }
 	// The attract's SEGA logo is up (it sets bit 16 of the flags at 0x500068 every frame it
 	// runs; clear again once the attract moves on): the first time, at about frame 728 from
@@ -298,12 +349,68 @@ public:
 	// the frames after it are no longer MAME's. False if the program isn't the one known. Before
 	// the boot reaches it (frame 85).
 	bool shorten_warning();
+	void restore_warning();   // (shorten_warning undone)
 	// Secret characters: the player select's Akira (either player's) is the fighter with this
 	// number instead: 9 Dural, 11 MUE and 12 KOJAC (Lion's body in Akira's moves, from the debug
 	// menu), 0 Akira himself. The select shows the fighter's portrait with Akira's name and
 	// profile. Takes effect as a cursor next moves onto him: set before the game starts (the
 	// menu restarts it). False for another number, or if the program isn't the one known.
 	bool set_secret_character(int fighter);
+	int select_slot_fighter(int slot) const;   // (the fighter the select's slot 0-9 sets, as its code reads the table (the Secret character's copy or not); -1 not known)
+	// Arcade settings > Debug mode: the arcade's own debug mode, as its secret code gives it (hold Service, then P1 Left, P, K,
+	// Right, Right, Down, P, Up, K, K: bit 14 of 0x508000, which lets the game read all of the board's switches) with
+	// switch 1 on (bit 0 of port G, which turns it on: the CPU load, the polygon count and the hits on the screen; P2
+	// Start with P2 Guard held stops the game for its menu, held P2 Start shows it, P1's stick moves in it). Set before
+	// each frame while on; off, nothing (the game as ever). Offline only: never on an online match's board.
+	void set_debug_mode(bool on) { m_debug_mode = on; }
+	// Cheats > Fight switches (offline only: never called on a match's board): written into work RAM before each frame
+	// of a fight (game_mode() 9). infinite: bit 0 player 1's energy, bit 1 player 2's, kept full; one_hit: every other
+	// fighter's energy down to 1; no_time: the round's clock held at its start; ring: 0 the game's (put back if a cheat's
+	// was on), 1 tiny (650), 2 huge (5000: no ring outs), the width the round checks ring outs against. See model2a.cpp's fight_cheats
+	// bird: Jacky's stage's bird (the arcade's code, both players holding Start, Down and P+K+G): 0 as the arcade, 1 one
+	// player's code calls it, 2 it's called as each fight on the stage starts
+	void fight_cheats(int infinite, bool one_hit, bool no_time, int ring, int bird = 0);
+	bool debug_mode() const { return m_debug_mode; }
+	// Cheats' random fighters (random_fighter.cpp). Each player's fighter: "" the select as ever, "*" a random
+	// fighter, a new one each game, or a name's (as on its energy bar: a seed's, the same fighter on any machine).
+	// Anything but "" is picked for that player at the select: three of the cast made one, its head, body and limbs
+	// from the three, its commands dealt from them a move group at a time, its stance the first's, its voice one of
+	// theirs, its name theirs blended. A name is a recipe, the same fighter in every game that has it (VF1's book's
+	// names VF1's, then VF2's own with Lion or Shun: the book). False (nothing changed) for a name not in the book.
+	// Random opponents: every computer opponent a random fighter (any of the book's), made afresh for each match.
+	// Applied by apply_random_fighters (the menu restarts the game).
+	static constexpr uint32_t RANDOM_SEEDS = 32768;   // (the numeric seeds VF2's own names are made from)
+	bool set_random_player(int pl, const std::string &setting);
+	void set_random_opponents(bool on);
+	// The settings into the game's tables: the ROMs as loaded when none is on. The program changed (made again) when
+	// the first goes on or the last off. False if the program isn't the one known (then all off). Before a reset.
+	bool apply_random_fighters();
+	void random_fighters_off();   // (online play: all off, the ROMs as loaded, until the next apply)
+	// Online play (vf2_netplay): every random choice from the match's seed, the same on both sides (Random's draws and
+	// the colours, never the clock), until random_fighters_off; a player's named fighter by its place in the book
+	// (from 1: random_fighter_names' value); and everything the feature knew forgotten (off first: the next use starts
+	// from the ROMs as they are then, the match's patches on, alike on both sides)
+	void set_random_seed(uint32_t seed);
+	bool set_random_player_place(int pl, uint32_t place);
+	void random_fighters_forget();
+	void random_fighters_decode();   // (every texture a random fighter may take decoded now, not as a match goes: a second or so)
+	const std::map<std::string, uint32_t> &random_fighter_names();   // (the book: every name, its place in it from 1; made once)
+	bool random_fighters_on() const;
+	// The ranking's names for random fighters (ranking_frame), as text for the host to keep beside the backup: a line
+	// an entry, its time, initials and fighter (hex) and its name; and its version (it changes as one is learnt)
+	std::string ranking_names() const;
+	void set_ranking_names(const std::string &text);
+	uint32_t ranking_names_version() const { return m_rank_version; }
+	// The player select hidden: everyone at it with a random fighter (one player alone, or both; online too), picked
+	// for them at once: who they got is a surprise as the fight comes in. A player picking as ever there, it shows
+	bool random_select_hidden() const;
+	std::string random_fighter_name(int pl);   // (a player's fighter's now, "" none: the energy bar's)
+	// What a name's fighter is made of, by whose: "head|body|arms|legs|moves (move groups)|voice" ("" none)
+	std::string random_fighter_makeup(const std::string &name);
+	// The book in its order: each name's recipe as the recipe spec's table has it ("name leader second third head
+	// voice", "-" none: what the next game carries), or (owners) "name leader second third head voice" (the head as
+	// in this game) then its 8 move groups' owners and "|" its 7 part groups' (0 the first)
+	std::vector<std::string> random_fighter_book(bool owners);
 
 	// Milestones (TGP upload, IRQs, first scheduler dispatch...) as they happen, to stderr.
 	std::function<void(const std::string &)> on_milestone;
@@ -327,6 +434,7 @@ public:
 
 	// Inputs, active low as on the cabinet (IN0: coins, service, start; IN1/IN2: players)
 	u8 m_in0 = 0xff, m_in1 = 0xff, m_in2 = 0xff, m_sw = 0xff;
+	bool m_debug_mode = false;   // (set_debug_mode: not in the saved state, a setting)
 
 	// The sound board's output since the host last took it: stereo pairs at SOUND_RATE (the
 	// SCSP's 22.5792 MHz / 512). Empty while the board is held (set_sound(false)).
@@ -336,6 +444,13 @@ public:
 	// reference runs for the CPU/video regression (the default). Takes effect at reset().
 	void set_sound(bool on) { m_sound_on = on; }
 	bool sound() const { return m_sound_on; }
+	// A board for its sound alone (online play's: the match's board runs with its sound held, the same on both
+	// sides, and this one plays what it sends): only the 68000 and the SCSP run (the i960, the TGP and the Z80
+	// never do), and the bytes for the sound board come from sound_bytes, a MIDI byte's time apart (320 us), as
+	// the UART would send them. From the next reset() (with set_sound(true)).
+	void set_sound_only(bool on) { m_sound_only = on; }
+	void sound_bytes(const uint8_t *b, size_t n);
+	size_t sound_bytes_waiting() const { return m_snd_queue.size(); }
 	// The link to the sound board a byte at a time (for the host): each byte the UART sends reaches
 	// the sound board's MIDI input when its stop bit would be read there, and the UART's status
 	// changes when the bit-level transmitter would change it, without running the UART's 500 kHz
@@ -376,6 +491,25 @@ private:
 	struct tgp_bus;
 	friend struct tgp_bus;
 
+	// Save states (save_state): the field list, run both ways; the device memories copied by the 4 KB pages
+	// written since (each page's save number when last written). The RAMs the recompiled code writes directly,
+	// and buffer RAM (the TGP's too), are copied whole.
+	template <class IO> void state(IO &io);
+	bool state_sane() const;
+	// (Cheats' random fighters in a save state, while they're on: the ROM's bytes they change as a match goes, and what
+	// they know of them; a load puts back the fighters the state had, made again if they're others now)
+	void random_state(m2::StateWriter &io);
+	void random_state(m2::StateReader &io);
+	enum { P_TILE, P_CHAR, P_PAL, P_XLAT, P_FB_A, P_FB_B, P_TEX0, P_TEX1, P_LUMA, PAGED };
+	static constexpr size_t PAGE = 4096;
+	std::vector<uint32_t> m_page_gen[PAGED];
+	uint32_t m_snap_id = 0, m_snap_epoch = 0, m_snap_gen = 1;
+	uint64_t m_rom_hash = 0;
+	void touch(int r, size_t byte) { m_page_gen[r][byte / PAGE] = m_snap_gen; }
+	u8 *paged_base(int r);   // (where each is now: swap_2d swaps the vectors)
+	size_t paged_bytes(int r) const;
+	void setup_pages();
+
 	romset::result m_roms;
 	const std::vector<u8> &m_rom, &m_data;
 	i960_device m_cpu;
@@ -386,10 +520,12 @@ private:
 
 	// memory
 	std::vector<u8> m_ram200, m_workram, m_bufferram, m_backup, m_cpuctl;
+	float m_ring_own = 0; bool m_ring_own_kept = false;   // (fight_cheats: the ring's width the game set, for Normal again; offline only, not in a state)
 	std::vector<u16> m_palram, m_colorxlat, m_fbvram_a, m_fbvram_b;
 	std::vector<u32> m_tex0, m_tex1;
 	std::vector<u8> m_lumaram, m_m2comm_share;
 	segas24_tile m_tiles;
+	std::mutex m_hud_mx;   // (the names are set by the host while a picture's drawn alongside)
 
 	// ---- MAME's scheduler (emu/schedule.cpp, diexec.cpp) for the i960 and the TGP ----
 	using atime = unsigned __int128;   // attoseconds since power-on
@@ -480,6 +616,10 @@ private:
 	u32 m_geo_write_start = 0;
 	std::unique_ptr<model2_video> m_video;
 	bool m_sound_on = false;
+	bool m_sound_only = false;
+	std::deque<uint8_t> m_snd_queue;   // (sound_only: the bytes to go to the sound board)
+	atime m_snd_next = 0;              // (and when the next may)
+	void snd_link_byte();              // (T_UART on a sound board alone: the next of them in)
 	float m_volume[2] = { 1, 1 };
 	float m_level = 1, m_limit = 1;   // set_level's gain; the limiter's gain now
 	bool m_backdrop_smooth = false;
@@ -487,9 +627,6 @@ private:
 	void backdrop_smooth(int w, bool enlarge);
 	std::vector<u32> m_bd_pad, m_side_px;    // render_parts': the backdrop padded; a 4:3 screen's sides
 	int m_ring_width = 0;                   // set_ring_width's (0: by difficulty)
-	float m_ring_own = 0;
-	bool m_ring_own_kept = false;
-	bool m_debug_mode = false;
 	int m_selected_vs_stage = 0;
 	bool m_draw_3d = true;   // the geometrizer and the 3D (m_geo_read_start_address is there)
 	u32 m_videocontrol = 0, m_framenum = 0;
@@ -526,9 +663,12 @@ private:
 	void bd_pixels(int mode, double dh, double dv, int &dx, int &dy) const;
 	void draw_2d(bool polygons, bool parts);
 	bool m_2d_wide = false, m_2d_filter = false;   // what the last draw_2d drew
+	bool m_hud_hidden = false;   // (set_hud_hidden: the host's, read when a picture's 2D is drawn)
+	int m_fc_dx = 0, m_fc_dy = 0;   // (the free camera's move of the backdrop for the picture being drawn: arcade pixels)
+	int m_fc_fx = 0, m_fc_fy = 0;   // (and the rest of it in the render scale's pixels)
+	void freecam_sky_move();
 	uint64_t m_2d_version = 0;
-	bool m_hud_hidden = false;
-	uint64_t m_2d_key[6] = { ~0ull };
+	uint64_t m_2d_key[7] = { ~0ull };
 	void compose(u32 *out, size_t stride, const bitmap_rgb32 *layer3d, int x0, int x1, bool smooth, u32 pen0, int bdx = 0, int bdy = 0);
 	// Antialiasing's Low (set_edge_aa): the 3D's edges smoothed once it's on the picture beneath it
 	bool m_edge_aa = false;
@@ -660,6 +800,22 @@ private:
 
 	// M2COMM link board (no link)
 	u8 m_m2comm_cn = 0, m_m2comm_fg = 0;
+
+	// Cheats' random fighters (random_fighter.cpp): made when first set, run after each frame while any is on
+	friend class random_fighters;
+	struct random_deleter { void operator()(random_fighters *) const; };
+	std::unique_ptr<random_fighters, random_deleter> m_random;
+	random_fighters &randoms();
+	void random_frame();
+	// The ranking's random fighters' names (the CHARACTER column's MUE or KOJAC, fighters 11 and 12: the random fighter
+	// who set the time, as VF1 Recomp's): each entry's (its time, initials and fighter, as the game keeps them) name,
+	// learnt as it comes in, kept by the host beside the backup (ranking_names), drawn over the column (drawing only)
+	std::map<std::string, std::string> m_rank_names;
+	uint32_t m_rank_version = 0;
+	bool m_tiles_subst_on = false;
+	void ranking_frame();
+	void random_select_inputs();   // (before a frame: the select's presses for a random player, select_inputs)
+	std::string m_random_hud[2];   // (the names under the energy bars offline: hud_names, under m_hud_mx)
 
 	// handlers by dword, for everything that isn't plain memory
 	u32 dev_read(u32 a, u32 mem_mask);

@@ -6,6 +6,7 @@
 // Galibert), by way of vf1-recomp; draw_sides draws past the arcade's edges for widescreen.
 #pragma once
 #include "mame_lite.h"
+#include <map>
 
 class segas24_tile
 {
@@ -33,7 +34,33 @@ public:
 		char_ram[o] = v;
 	}
 	uint64_t char_version = 0;          // (counts the tile graphics' writes: a copy of them is still good while it's the same)
-	void mark_dirty() { m_dirty = true; }   // (the RAMs swapped from outside: decode again)
+	void mark_dirty() { m_dirty = true; }
+	// (VF2's player select, drawing only: a player's cursor frame on the fighters' icons not drawn, bit 0 player 1's
+	// (tiles af80-af8d on map 0, rows 34-44), bit 1 player 2's (af8e-af9b): a random player's, whose slot isn't its own)
+	void hide_frames(uint8_t h) { if (h != m_hide_frames) { m_hide_frames = h; m_dirty = true; } }
+	uint8_t hidden_frames() const { return m_hide_frames; }
+	// (drawing only: map entries drawn as other tiles, entry index -> its tile word: VF2's ranking's random fighters'
+	// names)
+	void substitute(std::map<uint16_t, uint16_t> &&s)
+	{
+		if (s == m_subst) return;
+		for (const auto &[e, v] : m_subst) if (e < 0x4000) { m_entry_dirty[e] = 1; m_entries_dirty = true; }
+		m_subst = std::move(s);
+		for (const auto &[e, v] : m_subst) if (e < 0x4000) { m_entry_dirty[e] = 1; m_entries_dirty = true; }
+	}   // (the RAMs swapped from outside: decode again)
+	// n words from o of the tile RAM (maps true: the maps' entries) or of the tile graphics, written from
+	// outside (a save state's pages put back): decoded again at the next update()
+	void restored(bool maps, offs_t o, size_t n)
+	{
+		if (maps) {
+			for (size_t i = o; i < o + n && i < 0x4000; i++) m_entry_dirty[i] = 1;
+			m_entries_dirty = true;
+		} else {
+			for (size_t i = o; i < o + n && i < char_ram.size(); i += 16) m_char_dirty[i >> 4] = 1;
+			m_chars_dirty = true;
+			char_version++;
+		}
+	}
 
 	// One map as a 512x512 picture (after update()), for exporting the artwork.
 	void render_map(int l, uint32_t *out) const
@@ -55,6 +82,28 @@ public:
 						out[size_t(ty * 8 + y) * (w * 8) + tx * 8 + x] = m_pens[(color * 16 + ((row >> (28 - 4 * x)) & 0xf)) & 0x1fff];
 				}
 			}
+	}
+
+	// One tile (a map entry's word: its code and palette) drawn into bm at x, y, its pen 0 see-through; after
+	// update(). Drawing only: neither RAM is written
+	void draw_tile(bitmap_rgb32 &bm, int x, int y, uint16_t val) const
+	{
+		const uint32_t code = val & tile_mask, color = (val >> 7) & 0xff;
+		const uint16_t *c = &char_ram[(code * 16) & 0x3ffff];
+		for (int ty = 0; ty < 8; ty++) {
+			if (y + ty < 0 || y + ty >= bm.height()) continue;
+			const uint32_t row = (uint32_t(c[ty * 2]) << 16) | c[ty * 2 + 1];
+			for (int tx = 0; tx < 8; tx++)
+				if (const uint32_t p = (row >> (28 - 4 * tx)) & 0xf; p && x + tx >= 0 && x + tx < bm.width())
+					bm.pix(y + ty, x + tx) = m_pens[(color * 16 + p) & 0x1fff];
+		}
+	}
+	// whether a tile's graphics are all pen 0 (nothing there)
+	bool tile_empty(uint32_t code) const
+	{
+		const uint16_t *c = &char_ram[(code * 16) & 0x3ffff];
+		for (int i = 0; i < 16; i++) if (c[i]) return false;
+		return true;
 	}
 
 	// Decodes the four maps into 512x512 pen and flag planes; call once per frame before draw().
@@ -176,6 +225,19 @@ public:
 		}
 	}
 
+	// draw(), but nothing drawn outside cliprect (arcade pixels, the destination's column 0 at m_ox) nor past the
+	// bitmap, whichever way the layer is drawn: draw()'s whole-screen ways take the screen's rectangle and draw all of
+	// it, the split ones clip; a part of the layer drawn again here touches nothing else (m2hud's CHAMPION redraw)
+	void draw_clipped(bitmap_rgb32 &bitmap, const rectangle &cliprect, int layer, int lpri, int flags_in)
+	{
+		const rectangle c(std::max({ cliprect.min_x, 0, -m_ox }), std::min({ cliprect.max_x, 495, bitmap.width() - 1 - m_ox }),
+		                  std::max(cliprect.min_y, 0), std::min({ cliprect.max_y, 383, bitmap.height() - 1 }));
+		if (c.min_x > c.max_x || c.min_y > c.max_y) return;
+		m_only = &c;
+		draw(bitmap, c, layer, lpri, flags_in);
+		m_only = nullptr;
+	}
+
 	std::vector<uint16_t> char_ram, tile_ram;
 	int m_ox = 0;   // destination x of the arcade's column 0 (widescreen draws centre the picture)
 
@@ -272,6 +334,108 @@ public:
 		}
 	}
 
+	// The free camera: a backdrop layer (map 2 or 3) drawn as the game's camera turned by the free camera's yaw and
+	// pitch would see it, `dx` and `dy` pixels along (all of the picture's columns, -ext to 496 + ext): each line as
+	// draw() takes it (line_source; a line past the screen's as the screen's edge line, its map's rows carrying on),
+	// map 2's from the panorama where it has the row (`pan`, as draw_sides: all the way round), else from the map
+	// (wrapping: only what's in the game's view is right there). Map 2 holds the backdrop from its row 0 down; past
+	// its rows, its edge row faded over FADE lines to that row's average colour, not the map's other end. Not for
+	// the side-by-side split (can_shift false: drawn as it is).
+	bool can_shift(int layer) const
+	{
+		const uint16_t ctrl = tile_ram[0x5004 + ((layer >> 1) & 2)];
+		return !(ctrl & 0x6000) || (ctrl & 0x6000) >> 13 == 1;
+	}
+	void draw_shifted(bitmap_rgb32 &bitmap, int layer, int flags_in, int ext, const panorama *pan, int dx, int dy)
+	{
+		constexpr int FADE = 48;
+		const int l = layer >> 1;
+		const uint16_t ctrl = tile_ram[0x5004 + (l & 2)];
+		const bool split = ctrl & 0x6000;
+		const uint16_t *mask = &tile_ram[layer & 4 ? 0x6800 : 0x6000];
+		const uint8_t want = uint8_t((layer & 1) | 0x10);
+		const bool opaque = flags_in & DRAW_OPAQUE;
+		struct line { int m, my, x0, yc; };
+		line top, bottom;
+		if (!line_source(layer, 0, top.m, top.my, top.x0) || !line_source(layer, 383, bottom.m, bottom.my, bottom.x0)) return;
+		auto line_at = [&](int y) {   // (y any line, as if the screen went on)
+			line L;
+			L.yc = std::clamp(y, 0, 383);
+			line_source(layer, L.yc, L.m, L.my, L.x0);
+			L.my = (L.my + (y - L.yc)) & 511;
+			return L;
+		};
+		// (a panorama row not on the screen: placed as the nearest one that is; the rows scroll together)
+		int pan_row[64];
+		for (int r = 0; r < 64; r++) {
+			pan_row[r] = -1;
+			if (!pan || r >= pan->rows) continue;
+			for (int d = 0; d < 64 && pan_row[r] < 0; d++) {
+				if (r - d >= 0 && pan->at[r - d] >= 0) pan_row[r] = r - d;
+				else if (r + d < pan->rows && pan->at[r + d] >= 0) pan_row[r] = r + d;
+			}
+		}
+		auto sample = [&](const line &L, int x, uint16_t &pen, uint8_t &flag) {
+			const int my = L.my, x0 = L.x0, m = L.m;
+			const int r = my >> 3, pr = m == 2 ? pan_row[r] : -1;
+			if (pr >= 0) {
+				const int w = pan->cols * 8;
+				const int at = pan->at[pr] + ((x0 - pan->x0[pr] + 256) & 511) - 256;
+				const int px = (((at + x) % w) + w) % w;
+				const uint16_t e = pan->entries[size_t(r) * pan->cols + (px >> 3)];
+				const uint16_t *c = &char_ram[(size_t(e & tile_mask) * 16 + (my & 7) * 2) & 0x3ffff];
+				const uint32_t bits = (uint32_t(c[0]) << 16) | c[1];
+				const uint8_t p = (bits >> (28 - 4 * (px & 7))) & 0xf;
+				pen = uint16_t(((e >> 7) & 0xff) * 16 + p);
+				flag = p ? uint8_t(0x10 | ((e & 0x8000) ? 1 : 0)) : 0;
+			} else {
+				const int mx = (x0 + x) & 511;
+				pen = pix[m][size_t(my) * 512 + mx];
+				flag = flags[m][size_t(my) * 512 + mx];
+			}
+		};
+		// the lines map 2's rows reach, from the screen's edges out (another map at an edge, the sky's filler: any)
+		const int top_known = top.m == 2 ? -top.my : -(1 << 20), bottom_known = bottom.m == 2 ? 384 + (511 - bottom.my) : 1 << 20;
+		auto edge_colour = [&](int y) {   // the average of a line (its opaque pixels)
+			uint64_t r = 0, g = 0, b = 0, n = 0;
+			const line L = line_at(y);
+			for (int x = -ext; x < 496 + ext; x += 2) {
+				uint16_t pen; uint8_t flag;
+				sample(L, x, pen, flag);
+				if (!opaque && flag != want) continue;
+				const uint32_t c = m_pens[pen & 0x1fff];
+				r += c >> 16 & 0xff; g += c >> 8 & 0xff; b += c & 0xff; n++;
+			}
+			return n ? uint32_t(0xff000000 | (r / n) << 16 | (g / n) << 8 | (b / n)) : 0u;
+		};
+		uint32_t top_c = 0, bottom_c = 0;
+		if (dy < top_known) top_c = edge_colour(top_known);
+		if (383 + dy >= bottom_known) bottom_c = edge_colour(bottom_known - 1);
+		for (int y = 0; y < 384 && y < bitmap.height(); y++) {
+			uint32_t *row = &bitmap.pix(y);
+			int ys = y + dy, fade = 0;
+			uint32_t to = 0;
+			if (ys < top_known) { fade = top_known - ys; ys = top_known; to = top_c; }
+			else if (ys >= bottom_known) { fade = ys - bottom_known + 1; ys = bottom_known - 1; to = bottom_c; }
+			const uint32_t t = uint32_t(std::min(fade, FADE) * 256 / FADE);
+			const line L = line_at(ys);
+			for (int x = -ext; x < 496 + ext; x++) {
+				if (!split) {   // (the window mask, as draw_sides: by the screen's line and column)
+					const int mx = std::clamp(x, 0, 495);
+					uint16_t mk = mask[L.yc * 4 + (mx >> 7)];
+					if (l & 1) mk = ~mk;
+					if (mk & (0x8000 >> ((mx & 127) >> 3))) continue;
+				}
+				uint16_t pen; uint8_t flag;
+				sample(L, x + dx, pen, flag);
+				if (!opaque && flag != want) continue;
+				uint32_t c = m_pens[pen & 0x1fff];
+				if (t && to) c = 0xff000000 | ((((c & 0xff00ff) * (256 - t) + (to & 0xff00ff) * t) >> 8) & 0xff00ff) | ((((c & 0xff00) * (256 - t) + (to & 0xff00) * t) >> 8) & 0xff00);
+				row[m_ox + x] = c;
+			}
+		}
+	}
+
 private:
 	static constexpr uint32_t tile_mask = 0x3fff;
 	std::vector<uint16_t> pix[4];
@@ -281,12 +445,16 @@ private:
 	uint8_t m_entry_dirty[0x4000] = {}, m_char_dirty[0x4000] = {};
 	bool m_entries_dirty = false, m_chars_dirty = false;
 
+	uint8_t m_hide_frames = 0;   // (hide_frames)
+	std::map<uint16_t, uint16_t> m_subst;   // (substitute)
 	void decode_entry(int e)
 	{
 		const int l = e >> 12, ty = (e >> 6) & 63, tx = e & 63;
 		auto &pm = pix[l];
 		auto &fm = flags[l];
 		uint16_t val = tile_ram[e];
+		if (m_hide_frames && l == 0 && ty >= 34 && ty <= 44 && val >= 0xaf80 && val <= 0xaf9b && (m_hide_frames >> (val >= 0xaf8e ? 1 : 0) & 1)) val = 0x0020;
+		if (!m_subst.empty()) if (const auto it = m_subst.find(uint16_t(e)); it != m_subst.end()) val = it->second;
 		uint32_t code = val & tile_mask;
 		uint32_t color = (val >> 7) & 0xff;
 		uint8_t cat = (val & 0x8000) ? 1 : 0;
@@ -323,9 +491,19 @@ private:
 			}
 	}
 
+	const rectangle *m_only = nullptr;   // (draw_clipped's rectangle while it draws: draw_rect keeps to it)
+
 	void draw_rect(int l, bitmap_rgb32 &dm, const uint16_t *mask, uint16_t tpri, int fl, int win,
 				   int sx, int sy, int xx1, int yy1, int xx2, int yy2)
 	{
+		if (m_only) {   // (only the part in draw_clipped's rectangle: the source moved on with its start)
+			const int nx1 = std::max(xx1, m_only->min_x), ny1 = std::max(yy1, m_only->min_y);
+			const int nx2 = std::min(xx2, m_only->max_x + 1), ny2 = std::min(yy2, m_only->max_y + 1);
+			if (nx1 >= nx2 || ny1 >= ny2) return;
+			sx += nx1 - xx1;
+			sy = (sy + ny1 - yy1) & 511;
+			xx1 = nx1; yy1 = ny1; xx2 = nx2; yy2 = ny2;
+		}
 		tpri |= 0x10;
 		int dst_x = xx1;            // MAME takes the destination before the group shift
 		mask += yy1 * 4;
