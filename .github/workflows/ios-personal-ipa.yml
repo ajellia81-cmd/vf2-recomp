@@ -99,13 +99,23 @@ jobs:
           [[ "${#matches[@]}" == 1 && -f "${matches[0]}" ]]
           ipa="${matches[0]}"
           unzip -tq "$ipa"
+          require_anonymous_404() {
+            local endpoint="$1" status attempt
+            for attempt in 1 2 3; do
+              status=$(curl --max-time 15 -sS -o /dev/null -w '%{http_code}' -H 'Cache-Control: no-cache' "$endpoint") || status=000
+              if [[ "$status" == 404 ]]; then return 0; fi
+              printf 'Anonymous privacy probe attempt %s: HTTP %s\n' "$attempt" "$status"
+              case "$status" in 000|403|429|5??) sleep "$((attempt * 10))";; *) return 1;; esac
+            done
+            return 1
+          }
           tag="vf2-ios-offline-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           id=$(gh api -X POST "repos/$GITHUB_REPOSITORY/releases" -f tag_name="$tag" -f target_commitish="$GITHUB_SHA" -f name="$tag" -F draft=true --jq 'select(.draft == true) | .id')
           test -n "$id"
-          test "$(curl -sS -o /dev/null -w '%{http_code}' "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/$id")" = 404
+          require_anonymous_404 "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/$id"
           asset=$(gh api -X POST "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$id/assets?name=VirtuaFighter2-iOS-offline-unsigned.ipa" -H 'Content-Type: application/octet-stream' --input "$ipa" --jq 'select(.state == "uploaded") | .id')
           test -n "$asset"
           test "$(gh api "repos/$GITHUB_REPOSITORY/releases/$id" --jq '.draft')" = true
-          test "$(curl -sS -o /dev/null -w '%{http_code}' "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/$asset")" = 404
+          require_anonymous_404 "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/$asset"
           shasum -a 256 "$ipa"
           printf 'Verified unpublished release %s and asset %s\n' "$id" "$asset"
