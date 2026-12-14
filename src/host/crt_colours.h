@@ -412,6 +412,20 @@ constexpr int N_PRESETS = int(sizeof PRESETS / sizeof PRESETS[0]);
 // The player's settings: brightness and gamma in percent (100 as the game's), 50-150 and 50-200
 constexpr int BRIGHT_MIN = 50, BRIGHT_MAX = 150, GAMMA_MIN = 50, GAMMA_MAX = 200;
 
+// Shared by SDL's desktop GPU renderer and the native iOS final picture.
+inline void make_uniforms(float (&u)[12], int preset_i, int bright, int gamma)
+{
+	const preset &p = PRESETS[preset_i >= 0 && preset_i < N_PRESETS ? preset_i : 0];
+	const float k = std::pow(bright / 100.0f, 2.2f);
+	float g = p.gamma;
+	if (gamma != 100) g = (g > 0 ? g : 2.2f) / (gamma / 100.0f);
+	for (int row = 0; row < 3; ++row) {
+		for (int col = 0; col < 3; ++col)
+			u[row * 4 + col] = k * p.m[row * 3 + col];
+		u[row * 4 + 3] = row == 0 ? g : 0.0f;
+	}
+}
+
 class Colours
 {
 public:
@@ -422,13 +436,8 @@ public:
 		const bool plain = preset_i <= 0 && bright == 100 && gamma == 100;
 		if (plain || !ready(ren)) return false;
 		if (preset_i != set_p || bright != set_b || gamma != set_g) {
-			const preset &p = PRESETS[preset_i < N_PRESETS ? preset_i : 0];
-			// brightness: the light scaled, as much as the picture looks that much brighter (sRGB's out is about the
-			// 2.2th root); gamma: the exponent in divided by it (higher: the middle tones brighter)
-			const float k = std::pow(bright / 100.0f, 2.2f), gm = gamma / 100.0f;
-			float g = p.gamma;
-			if (gamma != 100) g = (g > 0 ? g : 2.2f) / gm;   // (sRGB's curve kept while the gamma is the game's)
-			const float u[12] = { k * p.m[0], k * p.m[1], k * p.m[2], g, k * p.m[3], k * p.m[4], k * p.m[5], 0, k * p.m[6], k * p.m[7], k * p.m[8], 0 };
+			float u[12];
+			make_uniforms(u, preset_i, bright, gamma);
 			SDL_SetGPURenderStateFragmentUniforms(state, 0, u, sizeof u);
 			set_p = preset_i; set_b = bright; set_g = gamma;
 		}

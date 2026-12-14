@@ -150,6 +150,9 @@
 #include "display_color.h"
 #include "present_rate.h"
 #include "crt_colours.h"
+#if defined(VF2_IOS)
+#include "ios_metal_colours.h"
+#endif
 #include "screen_filter.h"
 #include "../gpu/gpu3d.h"
 #include "menu.h"
@@ -615,7 +618,13 @@ struct settings
 		auto flag = [&](const char *k, bool &v) { int i = v; num(k, i, 0, 1); v = i; };
 		num("scale", scale, 0, MAX_SCALE);
 		num("ios_resolution", ios_resolution, 0, MAX_SCALE);
+#if defined(VF2_IOS)
+		// The retired iOS SDR gain is not interchangeable with the upstream
+		// linear-light control. Keep existing settings, but start this slider at 100%.
+		num("brightness_linear", brightness, crt::BRIGHT_MIN, crt::BRIGHT_MAX);
+#else
 		num("brightness", brightness, 50, 200);
+#endif
 		num("crt_colours", crt_colours, 0, crt::N_PRESETS - 1);
 		num("gamma", gamma, crt::GAMMA_MIN, crt::GAMMA_MAX);
 		num("frame_limit", frame_limit, -1, 144);
@@ -711,7 +720,12 @@ struct settings
 		fprintf(f, "settings_version = %d\n", version);
 		fprintf(f, "language = %s\nlog = %d\n", tr::choice_key(language), int(log_file));
 		fprintf(f, "haptics = %d\nhaptic_strength = %d\nhaptic_players = %d\n", int(haptics), haptic_strength, haptic_players);
-		fprintf(f, "ios_resolution = %d\nbrightness = %d\npads_swapped = %d\n", ios_resolution, brightness, int(pads_swapped));
+		fprintf(f, "ios_resolution = %d\npads_swapped = %d\n", ios_resolution, int(pads_swapped));
+#if defined(VF2_IOS)
+		fprintf(f, "brightness_linear = %d\n", brightness);
+#else
+		fprintf(f, "brightness = %d\n", brightness);
+#endif
 		fprintf(f, "crt_colours = %d\ngamma = %d\n", crt_colours, gamma);
 		fprintf(f, "frame_limit = %d\nvsync = %d\n", frame_limit, int(vsync));
 		fprintf(f, "hud_hidden = %d\n", int(hud_hidden));
@@ -2394,6 +2408,13 @@ static int run_game(int argc, char **argv, bool &quit_application)
 	auto on_off = [](bool b) { return std::string(b ? "On" : "Off"); };
 	auto wrap = [](int v, int n) { return (v % n + n) % n; };
 	crt::Colours crt_paint;
+	auto colour_failed = [&] {
+#if defined(VF2_IOS)
+		return ios_game_colours_failed();
+#else
+		return crt_paint.failed();
+#endif
+	};
 	auto back_item = [&] { return menu_item{ "Back", "Back to the previous page.", {}, {}, [&] { menu.pop(); } }; };
 	auto display_page = [&] {
 		menu_page p{ "Display", "", {} };
@@ -2514,14 +2535,20 @@ static int run_game(int argc, char **argv, bool &quit_application)
 			"On: a picture for each refresh of your screen (up to 120 a second), placed between the arcade's 57.5 frames a second, a frame behind them. Off: only the arcade's own frames, as on the cabinet (uneven on most screens).",
 			[&] { return on_off(cfg.smooth); },
 			[&](int) { cfg.smooth = !cfg.smooth; cfg_dirty = true; gov_fresh(); } });   // (the picture on show stays)
+#if defined(VF2_IOS)
+		p.items.push_back({ "Brightness", tr::D_BRIGHTNESS_HELP,
+			[&] { return std::to_string(cfg.brightness) + "%" + (cfg.brightness != 100 && colour_failed() ? " (unavailable)" : ""); },
+			[&](int d) { cfg.brightness = std::clamp(cfg.brightness + 5 * d, crt::BRIGHT_MIN, crt::BRIGHT_MAX); cfg_dirty = true; } });
+#else
 		p.items.push_back({ "Brightness", "100% is the original picture. Increase up to 200% to brighten the game; bright highlights may clip. Menus and touch controls are unchanged.",
 			[&] { return std::to_string(cfg.brightness) + "%"; },
 			[&](int d) { cfg.brightness = std::clamp(cfg.brightness + 10 * d, 50, 200); cfg_dirty = true; } });
+#endif
 		p.items.push_back({ "CRT colours", "Use the colours of an arcade monitor or TV. Off keeps the original colours.",
-			[&] { return std::string(crt::PRESETS[cfg.crt_colours].name) + (cfg.crt_colours && crt_paint.failed() ? " (unavailable)" : ""); },
+			[&] { return std::string(crt::PRESETS[cfg.crt_colours].name) + (cfg.crt_colours && colour_failed() ? " (unavailable)" : ""); },
 			[&](int d) { cfg.crt_colours = wrap(cfg.crt_colours + d, crt::N_PRESETS); cfg_dirty = true; } });
 		p.items.push_back({ "Gamma", "Higher gamma lifts midtones without changing black or white. 100% is the original.",
-			[&] { return std::to_string(cfg.gamma) + "%" + (cfg.gamma != 100 && crt_paint.failed() ? " (unavailable)" : ""); },
+			[&] { return std::to_string(cfg.gamma) + "%" + (cfg.gamma != 100 && colour_failed() ? " (unavailable)" : ""); },
 			[&](int d) { cfg.gamma = std::clamp(cfg.gamma + 5 * d, crt::GAMMA_MIN, crt::GAMMA_MAX); cfg_dirty = true; } });
 		p.items.push_back({ "Screen filter",
 			"Scanlines adds the dark lines between the arcade monitor's rows. CRT adds those, the monitor's red, green and blue stripes, and slightly darker corners. The lines need a large window or fullscreen to show.",
@@ -3695,8 +3722,20 @@ static int run_game(int argc, char **argv, bool &quit_application)
 		SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
 		SDL_RenderClear(ren);
 		SDL_Texture *window_picture = gpu.shown ? gpu_pic.target() : tex;
+		#if defined(VF2_IOS)
+		if (window_picture) {
+			bool drawn = false;
+			if (cfg.crt_colours != 0 || cfg.brightness != 100 || cfg.gamma != 100) {
+				float uniforms[12];
+				crt::make_uniforms(uniforms, cfg.crt_colours, cfg.brightness, cfg.gamma);
+				drawn = ios_draw_game_colours(ren, window_picture, uniforms);
+			}
+			if (!drawn) SDL_RenderTexture(ren, window_picture, nullptr, nullptr);
+		}
+#else
 		if (window_picture && !crt_paint.draw(ren, window_picture, nullptr, cfg.crt_colours, cfg.brightness, cfg.gamma))
 			draw_game_picture(ren, window_picture, cfg.brightness);
+#endif
 		draw_filter();
 		menu.render();
 		pace.blit += SDL_GetTicksNS() - tb;
