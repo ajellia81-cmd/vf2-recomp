@@ -3356,6 +3356,31 @@ static int run_game(int argc, char **argv, bool &quit_application)
 		};
 		// what follows a frame, here: scene sync, the picture to draw (into, held_now), the next frame's
 		// inputs, its sound, the hotkeys (false: no more frames this pass, the menu opened or a restart)
+		auto frame_inputs = [&]() -> bool {
+			// the inputs the game reads during the next frame: the script's, then the player's
+			uint8_t ports[input_script::N_PORTS];
+			if (!game_frame) return true; // Preserve the first frame after reset.
+			script.apply(game_frame - 1, ports);
+			uint8_t live[3];
+			SDL_Gamepad **game_pads = pads;
+			const hotkey hk = read_inputs(m, game_pads, pstate, cfg.ctl, live
+#if defined(VF2_IOS)
+				, &ios
+#endif
+			);
+			if (m.freecam()) live[0] = live[1] = live[2] = 0;
+			m.m_in0 = ports[input_script::IN0] & ~live[0];
+			m.m_in1 = ports[input_script::IN1] & ~live[1];
+			m.m_in2 = ports[input_script::IN2] & ~live[2];
+			m.m_sw = ports[input_script::SW];
+			switch (hk) {
+			case hotkey::menu: open_menu(); break;
+			case hotkey::scale: set_scale(scale % MAX_SCALE + 1); break;   // (as F5: 1x to 6x)
+			case hotkey::aspect: set_shape((aspect_i + 1) % N_ASPECTS); break;
+			case hotkey::none: break;
+			}
+			return !menu.is_open() && running;
+		};
 		auto frame_done = [&](bool last, bool &into, bool &held_now) -> bool {
 #if defined(VF2_IOS)
 			m.resolve_haptic_contacts(!cfg.haptics || ff || paused || menu.is_open() || ios_background || haptic_discard_pending);
@@ -3388,21 +3413,6 @@ static int run_game(int argc, char **argv, bool &quit_application)
 				if (show && !pipelined) new_picture = false;
 			}
 			load.frames++;
-			// the inputs the game reads during the next frame: the script's, then the player's
-			uint8_t ports[input_script::N_PORTS];
-			script.apply(game_frame, ports);
-			uint8_t live[3];
-			SDL_Gamepad **game_pads = pads;
-			const hotkey hk = read_inputs(m, game_pads, pstate, cfg.ctl, live
-#if defined(VF2_IOS)
-				, &ios
-#endif
-			);
-			if (m.freecam()) live[0] = live[1] = live[2] = 0;
-			m.m_in0 = ports[input_script::IN0] & ~live[0];
-			m.m_in1 = ports[input_script::IN1] & ~live[1];
-			m.m_in2 = ports[input_script::IN2] & ~live[2];
-			m.m_sw = ports[input_script::SW];
 			auto [shot_first, shot_last] = script.shots.equal_range(game_frame);
 			for (auto it = shot_first; it != shot_last; ++it)
 				write_png(("build/host_" + it->second + ".png").c_str(), picture->data(), picture->width(), picture->height());
@@ -3414,12 +3424,6 @@ static int run_game(int argc, char **argv, bool &quit_application)
 			if (pace_log && game_frame % 60 == 0)
 				fprintf(stderr, "frame %llu at %.3f s, queued %d bytes, made %zu\n", (unsigned long long)game_frame, double(SDL_GetTicksNS() - start_ns) / 1e9, audio ? SDL_GetAudioStreamQueued(audio) : -1, m.m_audio_out.size());
 			if (quit_after >= 0 && int64_t(game_frame) >= quit_after) running = false;
-			switch (hk) {
-			case hotkey::menu: open_menu(); break;
-			case hotkey::scale: set_scale(scale % MAX_SCALE + 1); break;   // (as F5: 1x to 6x)
-			case hotkey::aspect: set_shape((aspect_i + 1) % N_ASPECTS); break;
-			case hotkey::none: break;
-			}
 			// leaving the service menu: the PC way restarts at once, past the boot
 			if (g_left_test_menu) {
 				g_left_test_menu = false;
@@ -3439,6 +3443,7 @@ static int run_game(int argc, char **argv, bool &quit_application)
 			const bool last = (i == due - 1 && frame_picture) || script.shots.count(game_frame) ||
 				(quit_after >= 0 && int64_t(game_frame) + 1 >= quit_after);
 			if (audio && !ff && SDL_GetAudioStreamQueued(audio) == 0 && shown) load.starved++, pass_starved++;
+			if (!frame_inputs()) { frames_run -= due - i; break; }
 			const uint64_t te = SDL_GetTicksNS(), waited = m.render_waited_ns();
 			run_one(last);
 			pace.emu += SDL_GetTicksNS() - te;
@@ -3810,7 +3815,7 @@ static int run_game(int argc, char **argv, bool &quit_application)
 		uint64_t ahead_ns = 0, ahead_waited = 0;
 		if (emu_threaded && running && shown && smooth_on() && !capped_low && !paused && !menu.is_open() && !ff && !sound_full &&
 			!script.shots.count(game_frame) && !(quit_after >= 0 && int64_t(game_frame) + 1 >= quit_after) &&
-			frame_clock + FRAME_HZ / (hidden || screen_hz_now <= 0 ? 120.0 : double(screen_hz_now)) >= double(frames_run + 1)) {
+			frame_clock + FRAME_HZ / (hidden || screen_hz_now <= 0 ? 120.0 : double(screen_hz_now)) >= double(frames_run + 1) && frame_inputs()) {
 			if (audio && SDL_GetAudioStreamQueued(audio) == 0) load.starved++, pass_starved++;
 			frames_run++;
 			ran_ahead = true;

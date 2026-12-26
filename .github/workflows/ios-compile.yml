@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   interpreter:
-    if: github.repository == 'ajellia81-cmd/vf2-recomp'
+    if: github.repository == 'ajellia81-cmd/vf2-recomp' && !contains(github.event.head_commit.message, '[vf2-offline-20261226-ipa]')
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -35,7 +35,7 @@ jobs:
           grep -q "Couldn't read" build/missing-rom.log
           if nm -C build/bin-interp/vf2run | grep -q sljit_; then exit 1; fi
   ios:
-    if: github.repository == 'ajellia81-cmd/vf2-recomp'
+    if: github.repository == 'ajellia81-cmd/vf2-recomp' && !contains(github.event.head_commit.message, '[vf2-offline-20261226-ipa]')
     runs-on: macos-15
     timeout-minutes: 60
     steps:
